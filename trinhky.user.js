@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Trình ký Cần Thơ
 // @description  Thêm nút Thiết lập vào trang quản lý văn bản. Mã xác thực và nút Trình ký do người dùng tự làm.
-// @version      1.4.1
+// @version      1.4.2
 // @match        https://vanban.cantho.gov.vn/*
 // @match        https://login.cantho.gov.vn/*
 // @grant        GM.getValue
@@ -296,7 +296,8 @@ const wordToPdf = (() => {
   const any = (n, name) => [...n.getElementsByTagName('*')].filter(e => e.localName === name);
   const el = (doc, name, attrs = {}) => { const e = doc.createElementNS(W, 'w:' + name); for (const k in attrs) e.setAttributeNS(W, 'w:' + k, attrs[k]); return e; };
   const BREAK = '\uE004', PAGE = '\uE000', PAGES = '\uE001', TAB = '\uE003', PARA = 0xF0000, LINE = 0xE100, CHAR = 0xF1000;
-  const PT = 96 / 72;
+  // Safari làm tròn bề rộng chữ và chiều cao dòng theo điểm ảnh: dàn ở kích thước lớn gấp K lần rồi thu lại khi ghi PDF.
+  const K = 20, PT = 96 / 72 * K;
 
   // ----- Sửa XML trước khi dàn trang -----
   function prepare(doc, ctx, isHeader) {
@@ -309,6 +310,7 @@ const wordToPdf = (() => {
       if (m) m = doc.importNode(m, true); else { m = el(doc, 'tblCellMar'); for (const k of ['left', 'right']) m.append(el(doc, k, { w: '108', type: 'dxa' })); }
       pr.append(m);
     }
+    floats(doc, ctx);
     if (isHeader) fields(doc);
     spacing(doc); charSpacing(doc, ctx);
     // Đoạn không ghi kiểu thì dùng kiểu mặc định (thường là Normal).
@@ -330,6 +332,19 @@ const wordToPdf = (() => {
       if (l && (!r || r === 'auto')) s.setAttributeNS(W, 'w:line', Math.round(l * 1.149));
     }
   }
+  // Bảng đặt nổi (kéo thả tự do): đổi về bảng thường, giữ vị trí ngang và độ lệch dọc.
+  function floats(doc, ctx) {
+    for (const t of all(doc, 'tbl')) {
+      const pr = kid(t, 'tblPr'), f = kid(pr, 'tblpPr'); if (!f) { ctx.tops.push(null); continue; }
+      let n = t, sec = null; while (n && !sec) { n = n.nextElementSibling; if (n) sec = n.localName === 'sectPr' ? n : kid(kid(n, 'pPr'), 'sectPr'); }
+      const mar = kid(sec, 'pgMar'), L = +val(mar, 'left') || 0, top = Math.abs(+val(mar, 'top') || 0), H = val(f, 'horzAnchor') || 'text', V = val(f, 'vertAnchor') || 'text', xs = val(f, 'tblpXSpec'), x = +val(f, 'tblpX') || 0, y = +val(f, 'tblpY') || 0;
+      if (/center|right|outside/.test(xs || '')) { kids(pr, 'jc').forEach(e => e.remove()); pr.append(el(doc, 'jc', { val: xs === 'center' ? 'center' : 'right' })); }
+      else { kids(pr, 'jc').forEach(e => e.remove()); kids(pr, 'tblInd').forEach(e => e.remove()); pr.append(el(doc, 'tblInd', { w: String(Math.round((xs ? 0 : x) - (H === 'page' ? L : 0)) + (ctx.old ? 108 : 0)), type: 'dxa' })); }
+      // Theo lề hoặc theo trang thì chỉ dời được khi bảng đứng đầu văn bản.
+      const first = !t.previousElementSibling && t.parentNode.localName === 'body';
+      ctx.tops.push(val(f, 'tblpYSpec') ? null : V === 'text' ? y / 20 : first ? (V === 'page' ? y - top : y) / 20 : null); f.remove();
+    }
+  }
   // Độ co giãn chữ (Font > Advanced > Spacing, Scale): thư viện dàn trang bỏ qua, nên gắn ký hiệu rồi tự đặt sau.
   function charSpacing(doc, ctx) {
     const look = (id, k) => { for (let i = 0; id && ctx.styles[id] && i < 12; i++) { const r = kid(kid(ctx.styles[id], 'rPr'), k); if (r) return r; id = val(kid(ctx.styles[id], 'basedOn')); } return null; };
@@ -349,7 +364,7 @@ const wordToPdf = (() => {
       n.data = n.data.slice(2); if (ctx.chars[i].startsWith('jc')) { const e = document.createElement('span'), g = document.createRange(); g.selectNodeContents(n); const w = g.getBoundingClientRect().width * ctx.chars[i].slice(3); n.before(e); e.append(n); e.style.marginLeft = -w + 'px'; continue; }
       const e = n.parentElement, [s, sc] = ctx.chars[i].split('|').map(Number); let ls = s;
       if (sc !== 100) { const c = getComputedStyle(e), F = FONTS[(parseInt(c.fontWeight) >= 600 ? 1 : 0) + (c.fontStyle !== 'normal' ? 2 : 0)].c, t = [...e.textContent]; ls += (sc / 100 - 1) * t.reduce((a, ch) => a + (F[ch.codePointAt(0)] || F[63])[1], 0) / Math.max(1, t.length) / 1000 * parseFloat(c.fontSize) / PT; }
-      e.style.letterSpacing = ls + 'pt';
+      e.style.letterSpacing = ls * K + 'pt';
     }
   }
   const styleProp = (ctx, id, get) => { for (let i = 0; id && ctx.styles[id] && i < 12; i++) { const r = get(kid(ctx.styles[id], 'pPr')); if (r) return r; id = val(kid(ctx.styles[id], 'basedOn')); } return null; };
@@ -503,9 +518,9 @@ const wordToPdf = (() => {
   // Các dòng của một đoạn, tính theo vị trí thật.
   function rowsOf(p) {
     const all = document.createRange(), rows = []; all.selectNodeContents(p);
-    for (const r of [...all.getClientRects()].filter(r => r.height > 3).sort((x, y) => x.bottom - y.bottom)) {
+    for (const r of [...all.getClientRects()].filter(r => r.height > 3 * K).sort((x, y) => x.bottom - y.bottom)) {
       const last = rows[rows.length - 1];
-      if (last && r.top < last.bottom - 3) { last.top = Math.min(last.top, r.top); last.bottom = Math.max(last.bottom, r.bottom); } else rows.push({ top: r.top, bottom: r.bottom });
+      if (last && r.top < last.bottom - 3 * K) { last.top = Math.min(last.top, r.top); last.bottom = Math.max(last.bottom, r.bottom); } else rows.push({ top: r.top, bottom: r.bottom });
     }
     return rows;
   }
@@ -517,10 +532,10 @@ const wordToPdf = (() => {
     return p2;
   }
   function splitParagraph(p, limit) {
-    const rows = rowsOf(p); let keep = rows.findIndex(r => r.bottom > limit + .5); if (keep < 0) return null;
+    const rows = rowsOf(p); let keep = rows.findIndex(r => r.bottom > limit + .5 * K); if (keep < 0) return null;
     if (rows.length - keep === 1) keep--; // như Word: mỗi trang còn ít nhất 2 dòng của đoạn
     if (keep < 2) return null;
-    limit = rows[keep - 1].bottom + 1;
+    limit = rows[keep - 1].bottom + K;
     const tw = document.createTreeWalker(p, NodeFilter.SHOW_TEXT), rg = document.createRange();
     for (let n; (n = tw.nextNode());) {
       if (!n.length) continue;
@@ -542,7 +557,7 @@ const wordToPdf = (() => {
     for (const td of row.cells) {
       const cs = getComputedStyle(td), lim = limit - parseFloat(cs.paddingBottom), c2 = td.cloneNode(false), list = [...td.children];
       td.style.verticalAlign = c2.style.verticalAlign = 'top'; r2.append(c2);
-      const k = list.findIndex(x => bottomOf(x) > lim + 1);
+      const k = list.findIndex(x => bottomOf(x) > lim + K);
       if (k !== 0 && words(td)) kept = true;
       if (k < 0) { undo.push([td, c2]); continue; }
       const p2 = list[k].tagName === 'P' ? splitParagraph(list[k], lim) : null;
@@ -567,7 +582,7 @@ const wordToPdf = (() => {
   }
   function splitTable(t, limit, isFirst) {
     const rows = [...t.rows]; let h = 0; while (h < rows.length - 1 && rows[h].dataset.head) h++;
-    let r = rows.findIndex(x => x.getBoundingClientRect().bottom > limit + 1); if (r < 0) return null;
+    let r = rows.findIndex(x => x.getBoundingClientRect().bottom > limit + K); if (r < 0) return null;
     let tail = r >= h ? splitRow(rows[r], limit) : null;
     if (!tail && r <= h) { if (!isFirst) return null; r = h + 1; } // không để riêng dòng tiêu đề ở cuối trang
     const from = tail ? r + 1 : r; if (!tail && from >= rows.length) return null;
@@ -579,7 +594,7 @@ const wordToPdf = (() => {
   function squeeze(art, upto, avail) { // Word xếp vừa trang này: thu giãn dòng rất nhẹ cho khớp
     const list = [...art.querySelectorAll('p')].filter(p => !p.closest('td') || p.closest('article') === art), top = art.getBoundingClientRect().top;
     for (let i = 0; i < 4; i++) {
-      const need = upto() - top; if (need <= avail + .5) return;
+      const need = upto() - top; if (need <= avail + .5 * K) return;
       const f = Math.max(.93, avail / need - .002);
       for (const p of list) { const c = getComputedStyle(p), lh = parseFloat(c.lineHeight) || parseFloat(c.fontSize) * 1.149; p.style.lineHeight = lh * f + 'px'; for (const k of ['marginTop', 'marginBottom', 'paddingTop', 'paddingBottom']) p.style[k] = parseFloat(c[k]) * f + 'px'; }
     }
@@ -589,7 +604,7 @@ const wordToPdf = (() => {
   function paginate(root) {
     let splits = 0, stale = false;
     for (let i = 0, s; (s = root.querySelectorAll('section.docx')[i]) && i < 500; i++) {
-      const cs = getComputedStyle(s), pageH = parseFloat(cs.minHeight) || 1122.5, art = s.querySelector('article'); s.dataset.h = pageH; if (!art) continue;
+      const cs = getComputedStyle(s), pageH = parseFloat(cs.minHeight) || 1122.5 * K, art = s.querySelector('article'); s.dataset.h = pageH; if (!art) continue;
       const foot = s.querySelector('footer'), limit = s.getBoundingClientRect().top + pageH - parseFloat(cs.paddingBottom) - (foot ? Math.max(0, foot.getBoundingClientRect().height + parseFloat(getComputedStyle(foot).marginBottom || 0)) : 0);
       const artTop = art.getBoundingClientRect().top, avail = limit - artTop;
       let moved = null;
@@ -601,7 +616,7 @@ const wordToPdf = (() => {
         const at = () => { if (whole) { const q = p.previousElementSibling; return q ? bottomOf(q) : p.getBoundingClientRect().top; } const r = document.createRange(); r.setStartAfter(m); r.setEndAfter(p.lastChild); const q = [...r.getClientRects()].find(x => x.width > 1); return q ? q.top : p.getBoundingClientRect().bottom; };
         const y = at();
         if (y - limit > avail * .07 || (limit - y > avail * .2 && !blocks(p, limit - y))) { stale = true; break; }
-        if (y > limit + .5) squeeze(art, at, avail);
+        if (y > limit + .5 * K) squeeze(art, at, avail);
         const top = [...art.children].find(c => c.contains(p)); let rest = [];
         for (let n = top.nextSibling; n; n = n.nextSibling) rest.push(n);
         if (whole) { m.remove(); rest.unshift(top); } else { const o = m.parentNode, k = [...o.childNodes].indexOf(m); m.remove(); rest.unshift(tailOf(p, o, k)); }
@@ -609,7 +624,7 @@ const wordToPdf = (() => {
       }
       // 2) Không có dấu: ngắt khi hết chỗ.
       if (!moved) {
-        const list = [...art.children], k = list.findIndex(c => bottomOf(c) > limit + 1 && (words(c) || c.querySelector('img')));
+        const list = [...art.children], k = list.findIndex(c => bottomOf(c) > limit + K && (words(c) || c.querySelector('img')));
         if (k < 0) { continue; }
         const c = list[k], part = c.tagName === 'TABLE' ? splitTable(c, limit, k === 0) : c.tagName === 'P' ? splitParagraph(c, limit) : null;
         moved = part ? [part, ...list.slice(k + 1)] : list.slice(Math.max(k, 1)); if (!moved.length) continue; splits++;
@@ -625,6 +640,13 @@ const wordToPdf = (() => {
   const N = x => (Math.round(x * 1000) / 1000).toString();
   const rgb = c => { const m = /rgba?\(([^)]+)\)/.exec(c); if (!m) return null; const p = m[1].split(/[ ,/]+/).map(Number); return p[3] === 0 ? null : p.slice(0, 3).map(v => N(v / 255)).join(' '); };
 
+  let fontsOn = null;
+  const useFonts = () => fontsOn ||= (async () => {
+    try {
+      for (const [k, F] of FONTS.entries()) { const f = new FontFace('TrinhKySerif', Uint8Array.from(atob(F.f), c => c.charCodeAt(0)).buffer, { weight: k & 1 ? '700' : '400', style: k > 1 ? 'italic' : 'normal' }); await f.load(); document.fonts.add(f); }
+      return true;
+    } catch (e) { return false; }
+  })();
   return async function (bytes, plain) {
     const { PDF, JSZip, docx } = libs(), { PDFDocument, PDFName, PDFHexString } = PDF;
     const zip = await JSZip.loadAsync(bytes), parse = s => new DOMParser().parseFromString(s, 'text/xml');
@@ -632,7 +654,7 @@ const wordToPdf = (() => {
     const doc = await read('word/document.xml'); if (!doc) throw new Error('File không phải .docx hợp lệ');
     const sty = await read('word/styles.xml'), num = await read('word/numbering.xml');
     const set = await read('word/settings.xml');
-    const ctx = { lines: [], tabs: [], chars: [], defaults: sty && kid(kid(all(sty, 'docDefaults')[0], 'rPrDefault'), 'rPr'), defTab: (+val(set && all(set, 'defaultTabStop')[0]) || 720) / 20, warn: new Set(), styles: {}, num: num?.documentElement };
+    const ctx = { lines: [], tabs: [], chars: [], tops: [], defaults: sty && kid(kid(all(sty, 'docDefaults')[0], 'rPrDefault'), 'rPr'), defTab: (+val(set && all(set, 'defaultTabStop')[0]) || 720) / 20, warn: new Set(), styles: {}, num: num?.documentElement };
     if (sty) for (const s of all(sty, 'style')) { ctx.styles[val(s, 'styleId')] = s; if (val(s, 'type') === 'paragraph' && val(s, 'default') === '1') ctx.defaultStyle = val(s, 'styleId'); if (val(s, 'type') === 'table' && val(s, 'default') === '1') ctx.defaultTable = val(s, 'styleId'); }
     if (any(doc, 'del').length || any(doc, 'ins').length) ctx.warn.add('còn dấu vết chỉnh sửa (Track Changes)');
     // Chữ tô màu (bút dạ quang): báo cho người dùng, và bỏ khỏi PDF nếu họ chọn.
@@ -650,26 +672,35 @@ const wordToPdf = (() => {
     // Trang đầu không đánh số (titlePg): bỏ đầu trang của trang 1 sau khi dàn.
     let bare = false;
     for (const q of all(doc, 'sectPr')) { const t = kid(q, 'titlePg'); if (!t || /^(0|false)$/.test(val(t) || '')) continue; if (q === all(doc, 'sectPr')[0]) bare = true; t.remove(); kids(q, 'headerReference').concat(kids(q, 'footerReference')).filter(x => val(x, 'type') === 'first').forEach(x => x.remove()); }
-    prepare(doc, ctx, false); save('word/document.xml', doc);
+    ctx.old = oldTables; prepare(doc, ctx, false); const tops = ctx.tops; save('word/document.xml', doc);
     for (const n of Object.keys(zip.files)) if (/^word\/(header|footer)\d*\.xml$/.test(n)) { const h = await read(n); prepare(h, ctx, true); save(n, h); }
     if (sty) { spacing(sty); all(sty, 'numPr').forEach(x => x.remove()); save('word/styles.xml', sty); }
 
     const host = document.createElement('div'); host.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;overflow:hidden;z-index:-1;visibility:hidden';
     const sh = host.attachShadow({ mode: 'open' }), box = document.createElement('div'), base = document.createElement('style');
-    base.textContent = ':host{all:initial}div.w{position:absolute;left:0;top:0;width:3000px;font-family:"Times New Roman","Liberation Serif",serif;color:#000;-webkit-text-size-adjust:none;text-size-adjust:none;line-height:1.149;font-kerning:none;font-variant-ligatures:none}section.docx{margin:0!important;box-shadow:none!important}article table,article tr,article td{text-align:left!important}td{padding:0}sub,sup{font-size:.65em!important;line-height:0!important}sub{vertical-align:-.12em}sup{vertical-align:.38em}';
+    base.textContent = `:host{all:initial}div.w{position:absolute;left:0;top:0;width:${3000 * K}px;font-size:${10 * K}pt;font-family:"Times New Roman","Liberation Serif",serif;color:#000;-webkit-text-size-adjust:none;text-size-adjust:none;line-height:1.149;font-kerning:none;font-variant-ligatures:none}section.docx{margin:0!important;box-shadow:none!important}article table,article tr,article td{text-align:left!important}td{padding:0;box-sizing:border-box}sub,sup{font-size:.65em!important;line-height:0!important}sub{vertical-align:-.12em}sup{vertical-align:.38em}`;
     box.className = 'w'; sh.append(base, box); document.body.append(host);
     try {
       const st = document.createElement('div'); box.before(st);
       await docx.renderAsync(await zip.generateAsync({ type: 'uint8array' }), box, st, { inWrapper: false, ignoreLastRenderedPageBreak: true, ignoreFonts: true, useBase64URL: true, experimental: false, renderComments: false });
+      const grow = s => s.split(/(url\([^)]*\))/).map((x, i) => i % 2 ? x : x.replace(/(-?(?:\d+\.?\d*|\.\d+)(?:e-?\d+)?)(pt|px|cm|mm|in)\b/g, (_, v, u) => v * K + u)).join('');
+      for (const s of sh.querySelectorAll('style')) if (s !== base) s.textContent = grow(s.textContent);
+      for (const e of box.querySelectorAll('[style]')) if (!e.closest('svg')) e.style.cssText = grow(e.style.cssText);
       // Tài liệu kiểu cũ cộng dồn khoảng cách đoạn (chuyển lề thành đệm); kiểu mới gộp lại giống CSS.
       if (set && all(set, 'doNotUseHTMLParagraphAutoSpacing').length) for (const p of box.querySelectorAll('p')) { const c = getComputedStyle(p); if (c.borderTopStyle === 'none' && c.borderBottomStyle === 'none') { const a = c.marginTop, b = c.marginBottom; p.style.marginTop = p.style.marginBottom = '0'; p.style.paddingTop = a; p.style.paddingBottom = b; } }
+      // Bảng tự động: tổng bề rộng bằng đúng các cột ghi trong file, không để trình duyệt nới ra.
+      for (const t of box.querySelectorAll('table')) { if (t.style.width && t.style.width !== 'auto') continue; const w = [...t.querySelectorAll(':scope > colgroup > col')].map(c => parseFloat(c.style.width)); if (w.length && w.every(x => x > 0) && /pt$/.test(t.querySelector(':scope > colgroup > col').style.width)) t.style.width = w.reduce((a, b) => a + b, 0) + 'pt'; }
       // Word đời trước 2013 đẩy bảng sang trái đúng bằng lề trong của ô.
       if (oldTables) { const ts = [...box.querySelectorAll('article table')]; if (ts.length === shift.length) ts.forEach((t, i) => { if (!shift[i]) return; const c = t.querySelector('td'); if (c) t.style.marginLeft = parseFloat(getComputedStyle(t).marginLeft) - parseFloat(getComputedStyle(c).paddingLeft) + 'px'; }); }
       await Promise.all([...box.querySelectorAll('img')].map(i => i.decode().catch(() => 0)));
       // Canh giữa bảng không được làm chữ trong ô bị canh giữa theo.
       const dt = [...box.querySelectorAll('article table')]; if (dt.length === jcs.length) dt.forEach((t, i) => { if (jcs[i] === 'center') t.style.marginLeft = t.style.marginRight = 'auto'; else if (/right|end/.test(jcs[i] || '')) { t.style.marginLeft = 'auto'; t.style.marginRight = '0'; } });
+      if (dt.length === tops.length) dt.forEach((t, i) => { if (tops[i]) t.style.marginTop = tops[i] * K + 'pt'; });
       const dr = [...box.querySelectorAll('article tr')]; if (dr.length === trs.length) dr.forEach((t, i) => { if (trs[i].head) t.dataset.head = '1'; if (trs[i].cant) t.dataset.cant = '1'; });
       for (const w = document.createTreeWalker(box, NodeFilter.SHOW_TEXT); w.nextNode();) { const n = w.currentNode, k = n.data.indexOf(BREAK); if (k < 0) continue; const a = n.splitText(k), b = a.splitText(1), m = document.createElement('span'); m.dataset.pb = '1'; a.replaceWith(m); w.currentNode = b; if (b.data.includes(BREAK)) b.data = b.data.split(BREAK).join(''); }
+      // Dàn bằng đúng phông sẽ ghi vào PDF, để chữ không bị xô lệch so với lúc đo.
+      for (const w = document.createTreeWalker(box, NodeFilter.SHOW_TEXT); w.nextNode();) { const e = w.currentNode.parentElement, fam = w.currentNode.data.trim() && !e.closest('style') && getComputedStyle(e).fontFamily.split(',')[0].replace(/["']/g, '').trim(); if (fam && !/times|liberation serif|^serif$|symbol|wingdings/i.test(fam)) ctx.warn.add('dùng phông ' + fam + ', đã thay bằng Times New Roman'); }
+      if (await useFonts()) { const f = document.createElement('style'); f.textContent = 'div.w,div.w *{font-family:TrinhKySerif,"Times New Roman","Liberation Serif",serif!important;font-synthesis:none}'; sh.append(f); }
       // Word tính chiều cao dòng theo chữ có trong dòng, không theo cỡ chữ mặc định của đoạn.
       for (const p of box.querySelectorAll('p')) {
         if (!p.style.minHeight) p.style.minHeight = '0';
@@ -677,7 +708,7 @@ const wordToPdf = (() => {
         while (w.nextNode()) { const e = w.currentNode.parentElement; if (e === p) { if (w.currentNode.data) plainText = true; } else if (w.currentNode.data && !(w.currentNode.data.charCodeAt(0) >= LINE && w.currentNode.data.charCodeAt(0) < LINE + ctx.lines.length)) es.add(e); }
         if (plainText || !es.size) continue;
         const sz = [...es].map(e => [e, parseFloat(getComputedStyle(e).fontSize)]), max = Math.max(...sz.map(x => x[1]));
-        if (Math.abs(max - parseFloat(getComputedStyle(p).fontSize)) < .1) continue;
+        if (Math.abs(max - parseFloat(getComputedStyle(p).fontSize)) < .1 * K) continue;
         for (const e of p.querySelectorAll('span')) { const v = getComputedStyle(e).fontSize; e.dataset.fs = v; } for (const e of p.querySelectorAll('span')) e.style.fontSize = e.dataset.fs;
         p.style.fontSize = max + 'px';
       }
@@ -713,8 +744,8 @@ const wordToPdf = (() => {
         for (const e of s.querySelectorAll('table,td,th,p,span')) {
           const c = getComputedStyle(e), bg = rgb(c.backgroundColor), b = ['Top', 'Right', 'Bottom', 'Left'].map(k => c[`border${k}Style`] === 'none' || c[`border${k}Style`] === 'hidden' ? 0 : parseFloat(c[`border${k}Width`]));
           if (!bg && !b.some(Boolean)) continue;
-          const r = e.getBoundingClientRect(); for (const q of e.tagName === 'SPAN' ? e.getClientRects() : [r]) fill(q.left, q.top, q.right, q.bottom, bg);
-          const w = b.map(v => v && Math.max(v, .6));
+          const r = e.getBoundingClientRect(); for (const q of e.tagName === 'SPAN' ? e.getClientRects() : [r]) { const box = e.tagName === 'SPAN' && e.closest('p'), edge = box ? box.getBoundingClientRect().right - parseFloat(getComputedStyle(box).paddingRight) : Infinity; fill(q.left, q.top, Math.min(q.right, Math.max(edge, q.left)), q.bottom, bg); }
+          const w = b.map(v => v && Math.max(v, .6 * K));
           const col = /^T[DH]$/.test(e.tagName) && getComputedStyle(e.closest('table')).borderCollapse === 'collapse'; if (e.tagName === 'TABLE' && c.borderCollapse === 'collapse') continue;
           const o = v => col ? v / 2 : 0; // viền gộp nằm giữa hai ô
           if (w[0]) fill(r.left - o(w[3]), r.top - o(w[0]), r.right + o(w[1]), r.top + w[0] - o(w[0]), rgb(c.borderTopColor)); if (w[2]) fill(r.left - o(w[3]), r.bottom - w[2] + o(w[2]), r.right + o(w[1]), r.bottom + o(w[2]), rgb(c.borderBottomColor));
@@ -741,8 +772,6 @@ const wordToPdf = (() => {
             out.push(`0 0 0 RG ${N(l.t)} w ${N(X(x))} ${N(Y(ya))} m ${N(X(x + l.w * PT))} ${N(Y(yb))} l S`); continue;
           }
           const c = getComputedStyle(e); if (c.display === 'none') continue;
-          const fam = c.fontFamily.split(',')[0].replace(/["']/g, '').trim();
-          if (fam && !/times|liberation serif|^serif$|symbol|wingdings/i.test(fam) && n.data.trim()) ctx.warn.add('dùng phông ' + fam + ', đã thay bằng Times New Roman');
           const k = (parseInt(c.fontWeight) >= 600 ? 1 : 0) + (c.fontStyle !== 'normal' ? 2 : 0), F = FONTS[k].c, size = parseFloat(c.fontSize), col = rgb(c.color) || '0 0 0', upper = c.textTransform === 'uppercase';
           const draw = (from, to, rect) => {
             let t = n.data.slice(from, to).normalize('NFC'); if (upper) t = t.toUpperCase();
@@ -758,7 +787,7 @@ const wordToPdf = (() => {
           for (const m of n.data.matchAll(/[^\s]+/g)) {
             const a = m.index, b = a + m[0].length, q = rects(a, b); if (!q.length) continue;
             if (q.length === 1) {
-              if (g0 && Math.abs(g0.top - q[0].top) < 3 && q[0].left >= g0.right - 1 && !/[\t\n]/.test(n.data.slice(g0.b, a))) { g0.b = b; g0.right = q[0].right; } else groups.push(g0 = { a, b, left: q[0].left, right: q[0].right, top: q[0].top, height: q[0].height });
+              if (g0 && Math.abs(g0.top - q[0].top) < 3 * K && q[0].left >= g0.right - K && !/[\t\n]/.test(n.data.slice(g0.b, a))) { g0.b = b; g0.right = q[0].right; } else groups.push(g0 = { a, b, left: q[0].left, right: q[0].right, top: q[0].top, height: q[0].height });
               continue;
             }
             g0 = null;
@@ -779,7 +808,7 @@ const wordToPdf = (() => {
           // gạch chân, gạch ngang
           for (let u = e; u && u.tagName !== 'P' && u !== s; u = u.parentElement) {
             const d = getComputedStyle(u).textDecorationLine; if (!/underline|line-through/.test(d)) continue;
-            for (const r of rects(0, n.length)) { const bl = r.top + r.height * .891 / 1.107, th = Math.max(size * .049, .6), y = /underline/.test(d) ? bl + size * .11 : bl - size * .26; fill(r.left, y, r.right, y + th, col); }
+            for (const r of rects(0, n.length)) { const bl = r.top + r.height * .891 / 1.107, th = Math.max(size * .049, .6 * K), y = /underline/.test(d) ? bl + size * .11 : bl - size * .26; fill(r.left, y, r.right, y + th, col); }
             break;
           }
         }
@@ -866,8 +895,9 @@ const docToDocx = (() => {
     const fonts = []; { const [o, l] = fc(15); if (l) { let p = o + 4; const n = t.getUint16(o, true); for (let i = 0; i < n && p < o + l; i++) { const cb = T[p] + 1; let s = ''; for (let q = p + 40; q + 1 < p + cb; q += 2) { const c = t.getUint16(q, true); if (!c) break; s += String.fromCharCode(c); } fonts.push(s); p += cb; } } }
 
     // Kiểu (style)
-    const styles = []; let ftcDef = 0;
+    const styles = []; let ftcDef = 0, defChp = null, defPap = null;
     { const [o, l] = fc(1); if (l) { const cbs = t.getUint16(o, true), n = t.getUint16(o + 2, true), base = t.getUint16(o + 4, true); ftcDef = cbs >= 14 ? t.getUint16(o + 14, true) : 0; let p = o + 2 + cbs;
+      if (cbs > 24) try { const lsd = t.getUint16(o + 22, true), end = o + 2 + cbs; let q = o + 24 + 4 * t.getUint16(o + 8, true); if (lsd !== 4) q = end; if (q + 2 <= end) { const a = t.getUint16(q, true); if (q + 2 + a <= end) { defChp = T.subarray(q + 2, q + 2 + a); q += 2 + a; if (q + 2 <= end) { const b = t.getUint16(q, true); if (q + 2 + b <= end) defPap = T.subarray(q + 2, q + 2 + b); } } } } catch (e) {}
       for (let i = 0; i < n && p + 2 <= o + l; i++) { const cb = t.getUint16(p, true); p += 2; if (!cb) { styles.push(null); continue; } const s = { kind: t.getUint16(p + 2, true) & 15, base: t.getUint16(p + 2, true) >> 4, upx: [] }, c = t.getUint16(p + 4, true) & 15; let q = p + base; q += 2 + t.getUint16(q, true) * 2 + 2; if ((q - p) & 1) q++; for (let k = 0; k < c && q + 2 <= p + cb; k++) { const u = t.getUint16(q, true); s.upx.push(T.subarray(q + 2, q + 2 + u)); q += 2 + u; if ((q - p) & 1) q++; } styles.push(s); p += cb; } } }
 
     const chp0 = () => ({ hps: 20, ftc: ftcDef });
@@ -897,7 +927,7 @@ const docToDocx = (() => {
     }
     const sCache = {};
     function styleOf(i) { // gộp chuỗi kế thừa
-      if (sCache[i]) return sCache[i]; const s = styles[i], r = sCache[i] = { pap: {}, chp: chp0() }; if (!s) return r;
+      if (sCache[i]) return sCache[i]; const s = styles[i], r = sCache[i] = { pap: {}, chp: chp0() }; if (defChp) charProps(r.chp, defChp); if (defPap) paraProps(r.pap, defPap); if (!s) return r;
       const b = s.base !== 0xFFF && s.base !== i ? styleOf(s.base) : null; if (b) { r.pap = { ...b.pap }; r.chp = { ...b.chp }; }
       if (s.kind === 1) { if (s.upx[0]?.length > 2) paraProps(r.pap, s.upx[0].subarray(2)); if (s.upx[1]) charProps(r.chp, s.upx[1], b?.chp); } else if (s.kind === 2 && s.upx[0]) charProps(r.chp, s.upx[0], b?.chp);
       return r;
@@ -966,7 +996,12 @@ const docToDocx = (() => {
       }
       return out;
     }
-    const mark = (z, p) => rPr(chars(z - 1, p.sty)[0]);
+    const sized = r => { if (r?.g) for (const [op] of sprms(r.g)) if (op === 0x4A43) return true; return false; };
+    function mark(z, p, a) {
+      const [c, r] = chars(z - 1, p.sty);
+      if (levelOf(p) && (!sized(r) || c.hps === 20) && a < z - 1) { let k = a; while (k < z - 1 && text[k] <= 32) k++; if (k < z - 1) { const f = chars(k, p.sty)[0]; c.hps = f.hps; c.ftc = f.ftc; } }
+      return rPr(c);
+    }
 
     // Dòng bảng
     const edge = (d, o, neu) => { const ty = d.getUint8(o + (neu ? 5 : 1)), sz = d.getUint8(o + (neu ? 4 : 0)); if (d.getUint32(o, true) === 0xFFFFFFFF) return null; return ty && ty !== 255 ? { ty, sz: sz || 4, col: neu ? cv(d, o) || 'auto' : ICO[d.getUint8(o + 2)] || 'auto' } : { ty: 0 }; };
@@ -974,7 +1009,7 @@ const docToDocx = (() => {
       const r = { x: [0], tc: [], gap: 108, tb: null, jc: 0 }, set = (i, k, v) => { if (r.tc[i]) r.tc[i][k] = v; };
       for (const g of [...p.g, ...(p.huge || [])]) for (const [op, d, o, n, G] of sprms(g)) switch (op) {
         case 0xD608: { const m = G[o]; r.x = []; for (let i = 0; i <= m; i++) r.x.push(d.getInt16(o + 1 + i * 2, true)); r.tc = []; const q = o + 1 + (m + 1) * 2; for (let i = 0; i < m; i++) { const c = q + i * 20, has = c + 20 <= o + n, f = has ? d.getUint16(c, true) : 0; r.tc.push({ hm: f & 2, hf: f & 1, vm: f & 32, vr: f & 64, va: f >> 7 & 3, b: has ? [0, 1, 2, 3].map(k => edge(d, c + 4 + k * 4, false)) : [null, null, null, null] }); } break; }
-        case 0x9602: r.gap = d.getInt16(o, true); break; case 0x5400: case 0x548A: r.jc = d.getUint16(o, true); break; case 0x9407: r.h = d.getInt16(o, true); break; case 0x3403: case 0x3466: r.cant = !!d.getUint8(o); break; case 0x3404: r.head = !!d.getUint8(o); break;
+        case 0x9602: r.gap = d.getInt16(o, true); break; case 0x5400: case 0x548A: r.jc = d.getUint16(o, true); break; case 0x9407: r.h = d.getInt16(o, true); break; case 0x3403: case 0x3466: r.cant = !!d.getUint8(o); break; case 0x3404: r.head = !!d.getUint8(o); break; case 0x360D: r.pc = d.getUint8(o); break; case 0x940E: r.ax = d.getInt16(o, true); break; case 0x940F: r.ay = d.getInt16(o, true); break;
         case 0xD605: r.tb = [0, 1, 2, 3, 4, 5].map(k => edge(d, o + k * 4, false)); break; case 0xD613: r.tb = [0, 1, 2, 3, 4, 5].map(k => edge(d, o + k * 8, true)); break;
         case 0xD612: for (let i = 0; i * 10 + 10 <= n; i++) { const pat = d.getUint16(o + i * 10 + 8, true), col = cv(d, o + i * 10 + (pat === 1 ? 0 : 4)); if (col) set(i, 'sh', col); } break;
         case 0xD609: for (let i = 0; i * 2 + 2 <= n; i++) { const x = d.getUint16(o + i * 2, true), col = ICO[x >> 5 & 31]; if (x && col && col !== 'auto' && !r.tc[i]?.sh) set(i, 'sh', col); } break;
@@ -985,10 +1020,17 @@ const docToDocx = (() => {
       return r;
     }
     const brd = (k, e) => e && e.ty ? `<w:${k} w:val="${e.ty === 3 ? 'double' : e.ty === 6 ? 'dotted' : e.ty === 7 ? 'dashed' : 'single'}" w:sz="${e.sz}" w:space="0" w:color="${e.col}"/>` : `<w:${k} w:val="nil"/>`;
+    function floating(f) {
+      if (f.pc == null || (f.ax == null && f.ay == null)) return '';
+      const H = ['text', 'margin', 'page'][f.pc >> 6 & 3] || 'text', V = ['margin', 'page', 'text'][f.pc >> 4 & 3] || 'text', x = f.ax ?? 0, y = f.ay ?? 0;
+      const xs = { 0: 'left', '-4': 'center', '-8': 'right' }[x], ys = { '-4': 'top', '-8': 'center', '-12': 'bottom' }[y];
+      return `<w:tblpPr w:horzAnchor="${H}" w:vertAnchor="${V}" ${xs ? `w:tblpXSpec="${xs}"` : `w:tblpX="${x > 0 ? x - 1 : x}"`} ${ys ? `w:tblpYSpec="${ys}"` : `w:tblpY="${y > 0 ? y - 1 : y}"`}/>`;
+    }
     function table(rows) {
       const all = [...new Set(rows.flatMap(r => r.p.x))].sort((a, b) => a - b), xs = []; for (const x of all) if (!xs.length || x - xs[xs.length - 1] > 20) xs.push(x); const at = x => { let b = 0; xs.forEach((y, i) => { if (Math.abs(y - x) < Math.abs(xs[b] - x)) b = i; }); return b; };
-      const f = rows[0].p; let s = `<w:tbl><w:tblPr><w:tblW w:w="${xs[xs.length - 1] - xs[0]}" w:type="dxa"/>${f.jc ? `<w:jc w:val="${f.jc === 1 ? 'center' : 'right'}"/>` : ''}<w:tblInd w:w="${xs[0] + f.gap}" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="${f.gap}" w:type="dxa"/><w:right w:w="${f.gap}" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${xs.slice(1).map((x, i) => `<w:gridCol w:w="${x - xs[i]}"/>`).join('')}</w:tblGrid>`;
+      const f = rows[0].p; let s = `<w:tbl><w:tblPr>${floating(f)}<w:tblW w:w="${xs[xs.length - 1] - xs[0]}" w:type="dxa"/>${f.jc ? `<w:jc w:val="${f.jc === 1 ? 'center' : 'right'}"/>` : ''}<w:tblInd w:w="${xs[0] + f.gap}" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="${f.gap}" w:type="dxa"/><w:right w:w="${f.gap}" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${xs.slice(1).map((x, i) => `<w:gridCol w:w="${x - xs[i]}"/>`).join('')}</w:tblGrid>`;
       rows.forEach((r, ri) => {
+        r.p.tc.forEach((c, i) => { if (i && c.hm && !c.hf && /<w:t[ >]/.test(r.cells[i] || '')) { c.hm = 0; for (let j = i - 1; j >= 0; j--) if (r.p.tc[j].hf) { if (!r.p.tc[j + 1].hm) r.p.tc[j].hf = 0; break; } } });
         const p = r.p, before = at(p.x[0]); s += `<w:tr><w:trPr>${before ? `<w:gridBefore w:val="${before}"/>` : ''}${p.h ? `<w:trHeight w:val="${Math.abs(p.h)}"${p.h < 0 ? ' w:hRule="exact"' : ''}/>` : ''}${on('cantSplit', p.cant)}${on('tblHeader', p.head)}</w:trPr>`;
         for (let i = 0; i < p.tc.length; i++) {
           const c = p.tc[i]; if (c.hm && !c.hf && i) continue; let j = i + 1, body = r.cells[i] || ''; if (c.hf) while (j < p.tc.length && p.tc[j].hm && !p.tc[j].hf) body += r.cells[j++] || '';
@@ -1002,19 +1044,19 @@ const docToDocx = (() => {
     }
     // Duyệt một đoạn văn bản [a, z), ends: vị trí dấu ngắt phần -> sectPr
     function story(a, z, base, ends, hdr) {
-      let out = '', rows = [], cells = [], cell = '', s = a; const done = () => { if (rows.length) { out += table(rows); rows = []; } };
+      let out = '', s = a; const lv = []; // lv[k]: bảng đang mở ở cấp k + 1
+      const down = n => { while (lv.length > n) { const l = lv.pop(), x = l.rows.length ? table(l.rows) + (lv.length ? '' : '') : l.cells.join('') + l.cell; if (lv.length) lv[lv.length - 1].cell += x; else out += x; } };
       for (let i = a; i < z; i++) {
         const ch = text[i], sect = ends && ends[i]; if (ch !== 13 && ch !== 7 && !sect && i !== z - 1) continue;
-        const tail = ch === 13 || ch === 7 || (ch === 12 && sect), p = paraAt(s, i + 1);
-        if (p.ttp && ch === 7) { const r = rowProps(p); if (r.tc.length) rows.push({ p: r, cells }); cells = []; cell = ''; s = i + 1; continue; }
-        if ((p.itap || 0) > 1) { warn.add('có bảng lồng trong bảng'); if (p.inTtp) { s = i + 1; continue; } }
-        const inT = p.tab && (ch === 7 || ch === 13);
-        if (!inT) done();
-        const x = `<w:p>${pPr(p, mark(i + 1, p) + (sect || ''))}${runs(s, tail ? i : i + 1, p, base, hdr)}</w:p>`;
-        if (inT) { cell += x; if (ch === 7) { cells.push(cell); cell = ''; } } else out += x;
+        const tail = ch === 13 || ch === 7 || (ch === 12 && sect), p = paraAt(s, i + 1), deep = p.tab || p.ttp || p.inTtp ? Math.max(1, p.itap || 1) : 0;
+        down(deep); while (lv.length < deep) lv.push({ rows: [], cells: [], cell: '' });
+        const l = lv[deep - 1];
+        if (l && ((p.ttp && ch === 7) || p.inTtp)) { const r = rowProps(p); if (r.tc.length) l.rows.push({ p: r, cells: l.cells }); else l.cell = l.cells.join(''); l.cells = []; if (r.tc.length) l.cell = ''; s = i + 1; continue; }
+        const x = `<w:p>${pPr(p, mark(i + 1, p, s) + (sect || ''))}${runs(s, tail ? i : i + 1, p, base, hdr)}</w:p>`;
+        if (l) { l.cell += x; if (ch === 7 || p.inCell) { l.cells.push(l.cell); l.cell = ''; } } else out += x;
         s = i + 1;
       }
-      done(); return out;
+      down(0); return out;
     }
 
     // Phần (section), đầu trang, chân trang
@@ -1127,7 +1169,7 @@ header small{font-weight:400;opacity:.7;font-size:.8em}
 #newsGo{background:#b3261e;color:#fff;text-decoration:none;font-weight:600;border-radius:.6em;padding:.5em .8em;white-space:nowrap}
 </style><div class="root">
 <div id="news" role="status" hidden><span id="newsText"></span><a id="newsGo" target="_blank" rel="noreferrer">Cập nhật</a><button id="newsClose" aria-label="Đóng thông báo">×</button></div><button id="fab" class="red" hidden></button><div id="toast" role="status" hidden></div>
-<div id="panel" hidden><header><span>Trình ký <small>1.4.1</small></span><button id="close">Đóng</button></header><div id="body">
+<div id="panel" hidden><header><span>Trình ký <small>1.4.2</small></span><button id="close">Đóng</button></header><div id="body">
   <div class="box"><div class="row"><h2>1. Tệp ký số</h2><button id="pickMain">Chọn file Word</button></div>
     <p class="hint">Chọn file .docx hoặc .doc, app tự chuyển sang PDF. Cần đúng tuyệt đối thì chọn PDF xuất từ app Word. Không thấy file mới: bấm Duyệt → Tải về.</p><p id="warn" class="err" hidden></p><label class="check" id="plainWrap" hidden><input type="checkbox" id="plain"><span>File có chữ tô màu. Bỏ màu tô trong PDF</span></label><div id="main"></div></div>
   <div class="box"><div class="row"><h2>2. Tệp khác</h2><button id="pickExtra">+ Thêm file</button></div>
@@ -1441,7 +1483,7 @@ mount(); const early = setInterval(() => { mount(); if (host.isConnected && docu
 for (const ev of ['pageshow', 'DOMContentLoaded', 'load']) addEventListener(ev, mount);
 
 // ---------- Báo có bản mới (chỉ tải số phiên bản, không gửi gì đi; cập nhật do người dùng bấm trong Userscripts) ----------
-const VERSION = '1.4.1', META = 'https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky.meta.js';
+const VERSION = '1.4.2', META = 'https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky.meta.js';
 const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
 let asked = 0, hushed = '';
 async function checkNews() {
