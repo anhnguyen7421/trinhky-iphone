@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Trình ký Cần Thơ
 // @description  Thêm nút Thiết lập vào trang quản lý văn bản. Mã xác thực và nút Trình ký do người dùng tự làm.
-// @version      1.2.0
+// @version      1.2.1
 // @match        https://vanban.cantho.gov.vn/*
 // @match        https://login.cantho.gov.vn/*
 // @grant        GM.getValue
@@ -849,11 +849,12 @@ footer{background:#fff;border-top:.07em solid #d9e0e7;padding:.7em .9em calc(.7e
 #toast{position:fixed;left:1em;right:1em;bottom:calc(5.5em + env(safe-area-inset-bottom));z-index:2147483002;background:#17613a;color:#fff;border-radius:.8em;padding:.9em}
 .open{display:block;text-align:center;padding:.8em;background:#fff;border:.07em solid #b9c4d0;border-radius:.6em;color:#1f62ad;text-decoration:none;font-weight:600}
 #news{position:fixed;left:.7em;right:.7em;top:calc(.7em + env(safe-area-inset-top));z-index:2147483000;display:flex;gap:.6em;align-items:center;background:#fff7dd;border:.07em solid #e0c56a;border-radius:.8em;padding:.6em .8em;box-shadow:0 .2em .8em #0003}#news span{flex:1}#news button{border:0;background:none;font-size:1.3em}
+header small{font-weight:400;opacity:.7;font-size:.8em}
 </style><div class="root">
 <div id="news" role="status" hidden><span id="newsText"></span><button id="newsClose" aria-label="Đóng thông báo">×</button></div><button id="fab" class="red" hidden></button><div id="toast" role="status" hidden></div>
-<div id="panel" hidden><header><span>Trình ký</span><button id="close">Đóng</button></header><div id="body">
+<div id="panel" hidden><header><span>Trình ký <small>1.2.1</small></span><button id="close">Đóng</button></header><div id="body">
   <div class="box"><div class="row"><h2>1. Tệp ký số</h2><button id="pickMain">Chọn file Word</button></div>
-    <p class="hint">Chọn .docx, app tự chuyển sang PDF. Cần đúng tuyệt đối thì chọn PDF xuất từ app Word.</p><p id="warn" class="err" hidden></p><label class="check" id="plainWrap" hidden><input type="checkbox" id="plain"><span>File có chữ tô màu. Bỏ màu tô trong PDF</span></label><div id="main"></div></div>
+    <p class="hint">Chọn .docx, app tự chuyển sang PDF. Cần đúng tuyệt đối thì chọn PDF xuất từ app Word. Không thấy file mới: bấm Duyệt → Tải về.</p><p id="warn" class="err" hidden></p><label class="check" id="plainWrap" hidden><input type="checkbox" id="plain"><span>File có chữ tô màu. Bỏ màu tô trong PDF</span></label><div id="main"></div></div>
   <div class="box"><div class="row"><h2>2. Tệp khác</h2><button id="pickExtra">+ Thêm file</button></div>
     <p class="hint">File Word gốc được thêm sẵn. Bấm + để kèm thêm file.</p><div id="extras"></div></div>
   <div class="box"><label>Trích yếu<textarea id="summary" rows="3"></textarea></label>
@@ -864,7 +865,7 @@ footer{background:#fff;border-top:.07em solid #d9e0e7;padding:.7em .9em calc(.7e
   <div id="pages"></div>
 </div><footer><p id="msg" role="status"></p><button id="go" class="red" disabled>Thiết lập</button></footer></div>
 <div id="lock" role="alertdialog" hidden><div class="card"><div class="spin"></div><strong id="lockTitle"></strong><span id="lockText"></span><div id="bar"><b></b></div><span class="hint">Vui lòng chờ, đừng chuyển sang app khác</span></div></div>
-<input type="file" id="inMain" accept=".docx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden><input type="file" id="inExtra" multiple hidden><input type="file" id="inSig" accept="image/*" hidden></div>`;
+<input type="file" id="inMain" hidden><input type="file" id="inExtra" multiple hidden><input type="file" id="inSig" accept="image/*" hidden></div>`;
 const $ = id => root.getElementById(id);
 const FIELDS = ['loai', 'nguoiKy', 'lanhDao'];
 const MAX = 130 * 1024 * 1024;
@@ -970,18 +971,21 @@ $('addSig').onclick = () => $('inSig').click();
 $('inMain').onchange = async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   say('');
-  const word = /\.docx$/i.test(f.name);
-  if (!word && !/\.pdf$/i.test(f.name)) return say(/\.doc$/i.test(f.name) ? 'File .doc đời cũ không chuyển được trên iPhone. Mở bằng app Word rồi lưu thành .docx hoặc PDF.' : 'Hãy chọn file .docx hoặc .pdf.', true);
+  // Nhận loại theo nội dung, vì file tải từ app khác có khi sai hoặc thiếu đuôi.
+  const head = new Uint8Array(await f.slice(0, 1024).arrayBuffer()), sig4 = [...head.slice(0, 4)].map(x => x.toString(16).padStart(2, '0')).join('');
+  const isPdf = String.fromCharCode(...head).includes('%PDF-'), word = !isPdf && sig4 === '504b0304';
+  if (sig4 === 'd0cf11e0') return say('Đây là file Word đời cũ (.doc), iPhone không tự chuyển được. Mở bằng app Word → lưu bản sao thành .docx hoặc xuất PDF, rồi chọn lại.', true);
+  if (!word && !isPdf) return say('File này không phải Word (.docx) hoặc PDF.', true);
   if (f.size > MAX) return say('File lớn hơn 130MB.', true);
   lock(word ? 'Đang chuyển sang PDF' : 'Đang mở PDF', f.name); await sleep(50);
   try {
     const raw = new Uint8Array(await f.arrayBuffer()), made = word ? await wordToPdf(raw, false) : null, bytes = made ? made.bytes : raw;
     await preview(bytes);
     $('plain').checked = false; $('plainWrap').hidden = !made?.marked;
-    main = { sign: made?.sign, raw: word ? raw : null, name: f.name.replace(/\.docx$/i, '.pdf'), from: word ? f.name : '', bytes };
+    main = { sign: made?.sign, raw: word ? raw : null, name: f.name.replace(/\.(docx?|pdf|zip)$/i, '') + '.pdf', from: word ? f.name : '', bytes };
     $('warn').hidden = !made?.warn.length; $('warn').textContent = made?.warn.length ? 'Cần xem kỹ PDF bên dưới: ' + made.warn.join('; ') + '.' : '';
     extras = extras.filter(x => !x.auto);
-    if (word) { const g = new File([raw], f.name, { type: f.type }); g.auto = true; extras.unshift(g); await readSummary(g); }
+    if (word) { const g = new File([raw], f.name.replace(/\.(docx?|zip)$/i, '') + '.docx', { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }); g.auto = true; extras.unshift(g); await readSummary(g); }
     sig = null; $('clearSig').hidden = true; $('sigBox').hidden = false; showFiles();
   } catch (x) { say('Không mở được file: ' + (/encrypt/i.test(x.message) ? 'file có đặt mật khẩu' : x.message), true); }
   lock();
@@ -1156,7 +1160,7 @@ $('go').onclick = async () => {
 scale(); document.body.append(host);
 
 // ---------- Báo có bản mới (chỉ tải số phiên bản, không gửi gì đi; cập nhật do người dùng bấm trong Userscripts) ----------
-const VERSION = '1.2.0', META = 'https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky.meta.js';
+const VERSION = '1.2.1', META = 'https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky.meta.js';
 const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
 try {
   if (typeof GM.xmlHttpRequest === 'function') GM.xmlHttpRequest({ method: 'GET', url: META + '?t=' + Math.floor(Date.now() / 6e5), onload: r => {
