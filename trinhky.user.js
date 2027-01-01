@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Trình ký Cần Thơ
 // @description  Thêm nút Thiết lập vào trang quản lý văn bản. Mã xác thực và nút Trình ký do người dùng tự làm.
-// @version      1.2.1
+// @version      1.3.0
 // @match        https://vanban.cantho.gov.vn/*
 // @match        https://login.cantho.gov.vn/*
 // @grant        GM.getValue
@@ -791,6 +791,263 @@ const wordToPdf = (() => {
     } finally { host.remove(); }
   };
 })();
+// ---------- Đọc Word 97-2003 (.doc): dựng lại thành .docx trong bộ nhớ để dùng chung phần chuyển PDF ----------
+const docToDocx = (() => {
+  // Kho OLE2 (Compound File)
+  function openOle(b) {
+    const v = new DataView(b.buffer, b.byteOffset, b.byteLength), ss = 1 << v.getUint16(30, true), ms = 1 << v.getUint16(32, true), at = s => (s + 1) * ss, END = 0xFFFFFFFA;
+    const dif = []; for (let i = 0; i < 109; i++) dif.push(v.getUint32(76 + i * 4, true));
+    for (let s = v.getUint32(68, true), n = 0; s < END && n < 5000; n++) { const k = ss / 4 - 1; for (let i = 0; i < k; i++) dif.push(v.getUint32(at(s) + i * 4, true)); s = v.getUint32(at(s) + k * 4, true); }
+    const fat = []; for (const s of dif) if (s < END && at(s) + ss <= b.length) for (let i = 0; i < ss / 4; i++) fat.push(v.getUint32(at(s) + i * 4, true));
+    const chain = (s, t) => { const r = []; const seen = new Set(); while (s < END && s < t.length && !seen.has(s)) { seen.add(s); r.push(s); s = t[s]; } return r; };
+    const big = s => { const c = chain(s, fat), o = new Uint8Array(c.length * ss); c.forEach((x, i) => o.set(b.subarray(at(x), at(x) + ss), i * ss)); return o; };
+    const dir = big(v.getUint32(48, true)), dv = new DataView(dir.buffer), ent = {}; let root = null;
+    for (let o = 0; o + 128 <= dir.length; o += 128) {
+      const n = dv.getUint16(o + 64, true); if (!n) continue;
+      let name = ''; for (let i = 0; i < n / 2 - 1; i++) name += String.fromCharCode(dv.getUint16(o + i * 2, true));
+      const e = { start: dv.getUint32(o + 116, true), size: dv.getUint32(o + 120, true) }; if (dir[o + 66] === 5) root = e; else if (dir[o + 66] === 2 && !(name in ent)) ent[name] = e;
+    }
+    const cut = v.getUint32(56, true), mf = big(v.getUint32(60, true)), mv = new DataView(mf.buffer), mfat = []; for (let i = 0; i + 4 <= mf.length; i += 4) mfat.push(mv.getUint32(i, true));
+    const mini = root ? big(root.start) : new Uint8Array(0);
+    return name => {
+      const e = ent[name]; if (!e) return null; if (e.size >= cut) return big(e.start).subarray(0, e.size);
+      const c = chain(e.start, mfat), o = new Uint8Array(c.length * ms); c.forEach((x, i) => o.set(mini.subarray(x * ms, x * ms + ms), i * ms)); return o.subarray(0, e.size);
+    };
+  }
+  const dv = b => new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const CP1252 = '€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ';
+  const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/g, '');
+  const ICO = ['auto', '000000', '0000FF', '00FFFF', '00FF00', 'FF00FF', 'FF0000', 'FFFF00', 'FFFFFF', '00008B', '008B8B', '006400', '8B008B', '8B0000', '808000', 'A9A9A9', 'D3D3D3'];
+  const HL = ['', 'black', 'blue', 'cyan', 'green', 'magenta', 'red', 'yellow', 'white', 'darkBlue', 'darkCyan', 'darkGreen', 'darkMagenta', 'darkRed', 'darkYellow', 'darkGray', 'lightGray'];
+  const cv = (d, o) => d.getUint8(o + 3) === 0xFF ? null : [0, 1, 2].map(i => d.getUint8(o + i).toString(16).padStart(2, '0')).join('');
+
+  function* sprms(g) {
+    const d = dv(g);
+    for (let o = 0; o + 2 < g.length + 0;) {
+      const op = d.getUint16(o, true); o += 2; const k = op >> 13; let n = [1, 1, 2, 4, 2, 2, 0, 3][k];
+      if (k === 6) { if (op === 0xD608) { if (o + 2 > g.length) return; n = d.getUint16(o, true) - 1; o += 2; } else if (op === 0xC615 && g[o] === 255) { const del = g[o + 1], add = g[o + 2 + del * 4]; n = 2 + del * 4 + add * 3; o += 1; n -= 0; } else { n = g[o]; o += 1; } }
+      if (n < 0 || o + n > g.length) return;
+      yield [op, d, o, n, g]; o += n;
+    }
+  }
+
+  return async function (bytes) {
+    const ole = openOle(bytes), W = ole('WordDocument'); if (!W) throw new Error('file .doc không hợp lệ');
+    const w = dv(W); if (w.getUint16(0, true) !== 0xA5EC || w.getUint16(2, true) < 0xC1) throw new Error('file .doc quá cũ (trước Word 97)');
+    const fl = w.getUint16(10, true); if (fl & 0x100) throw new Error('file có đặt mật khẩu');
+    const T = ole(fl & 0x200 ? '1Table' : '0Table'), t = dv(T), Data = ole('Data') || new Uint8Array(0), D = dv(Data), warn = new Set();
+    const fc = i => { const o = 154 + i * 8; return [w.getUint32(o, true), w.getUint32(o + 4, true)]; };
+    const plc = (i, size, dd = t) => { const [o, l] = fc(i); if (!l) return null; const n = (l - 4) / (4 + size) | 0, cp = [], at = []; for (let k = 0; k <= n; k++) cp.push(dd.getUint32(o + k * 4, true)); for (let k = 0; k < n; k++) at.push(o + (n + 1) * 4 + k * size); return { n, cp, at }; };
+    const ccp = [0x4C, 0x50, 0x54].map(o => w.getInt32(o, true));
+
+    // Bảng mảnh: nối văn bản, nhớ vị trí byte của từng ký tự
+    const pieces = [], prcs = []; { let [o, l] = fc(33); const end = o + l; while (o < end) { if (T[o] === 1) { const n = t.getUint16(o + 1, true); prcs.push(T.subarray(o + 3, o + 3 + n)); o += 3 + n; } else if (T[o] === 2) { const n = (t.getUint32(o + 1, true) - 4) / 12, b = o + 5; for (let i = 0; i < n; i++) { const p = b + (n + 1) * 4 + i * 8, f = t.getUint32(p + 2, true), prm = t.getUint16(p + 6, true); pieces.push({ a: t.getUint32(b + i * 4, true), z: t.getUint32(b + i * 4 + 4, true), one: !!(f & 0x40000000), fc: f & 0x40000000 ? (f & 0x3FFFFFFF) / 2 : f & 0x3FFFFFFF, prm }); } break; } else break; } }
+    if (!pieces.length) throw new Error('không tìm thấy nội dung trong file .doc');
+    const total = pieces[pieces.length - 1].z, text = new Uint16Array(total), fcOf = new Uint32Array(total), prmOf = new Uint16Array(total);
+    for (const p of pieces) for (let c = p.a; c < p.z; c++) { const f = p.fc + (c - p.a) * (p.one ? 1 : 2); if (f + 1 >= W.length + 1) break; fcOf[c] = f; prmOf[c] = p.prm; text[c] = p.one ? (W[f] >= 128 && W[f] < 160 ? CP1252.charCodeAt(W[f] - 128) : W[f]) : w.getUint16(f, true); }
+
+    // Các trang định dạng (FKP)
+    const fkps = (i, para) => {
+      const p = plc(i, 4), runs = []; if (!p) return runs;
+      for (let k = 0; k < p.n; k++) {
+        const base = (t.getUint32(p.at[k], true) & 0x3FFFFF) * 512, n = W[base + 511]; if (base + 512 > W.length) continue;
+        for (let j = 0; j < n; j++) {
+          const a = w.getUint32(base + j * 4, true), z = w.getUint32(base + j * 4 + 4, true), off = W[base + (n + 1) * 4 + j * (para ? 13 : 1)] * 2; let g = null, istd = 0;
+          if (off) { let o = base + off, cb = W[o]; if (para) { let size; if (cb) { size = 2 * cb - 1; o += 1; } else { size = 2 * W[o + 1]; o += 2; } istd = w.getUint16(o, true); g = W.subarray(o + 2, o + size); } else g = W.subarray(o + 1, o + 1 + cb); }
+          runs.push({ a, z, g, istd });
+        }
+      }
+      return runs.sort((x, y) => x.a - y.a);
+    };
+    const chpx = fkps(12, false), papx = fkps(13, true);
+    const find = (r, f) => { let lo = 0, hi = r.length - 1; while (lo <= hi) { const m = (lo + hi) >> 1; if (f < r[m].a) hi = m - 1; else if (f >= r[m].z) lo = m + 1; else return r[m]; } return null; };
+    const extra = prm => prm & 1 ? prcs[prm >> 1] : null;
+
+    // Phông
+    const fonts = []; { const [o, l] = fc(15); if (l) { let p = o + 4; const n = t.getUint16(o, true); for (let i = 0; i < n && p < o + l; i++) { const cb = T[p] + 1; let s = ''; for (let q = p + 40; q + 1 < p + cb; q += 2) { const c = t.getUint16(q, true); if (!c) break; s += String.fromCharCode(c); } fonts.push(s); p += cb; } } }
+
+    // Kiểu (style)
+    const styles = []; let ftcDef = 0;
+    { const [o, l] = fc(1); if (l) { const cbs = t.getUint16(o, true), n = t.getUint16(o + 2, true), base = t.getUint16(o + 4, true); ftcDef = cbs >= 14 ? t.getUint16(o + 14, true) : 0; let p = o + 2 + cbs;
+      for (let i = 0; i < n && p + 2 <= o + l; i++) { const cb = t.getUint16(p, true); p += 2; if (!cb) { styles.push(null); continue; } const s = { kind: t.getUint16(p + 2, true) & 15, base: t.getUint16(p + 2, true) >> 4, upx: [] }, c = t.getUint16(p + 4, true) & 15; let q = p + base; q += 2 + t.getUint16(q, true) * 2 + 2; if ((q - p) & 1) q++; for (let k = 0; k < c && q + 2 <= p + cb; k++) { const u = t.getUint16(q, true); s.upx.push(T.subarray(q + 2, q + 2 + u)); q += 2 + u; if ((q - p) & 1) q++; } styles.push(s); p += cb; } } }
+
+    const chp0 = () => ({ hps: 20, ftc: ftcDef });
+    const TOG = { 0x0835: 'b', 0x0836: 'i', 0x0837: 'strike', 0x083A: 'sm', 0x083B: 'caps', 0x083C: 'hide' };
+    function charProps(c, g, sty) {
+      for (const [op, d, o] of sprms(g)) {
+        const k = TOG[op]; if (k) { const x = d.getUint8(o); c[k] = x === 0x80 ? !!sty?.[k] : x === 0x81 ? !sty?.[k] : !!x; continue; }
+        switch (op) {
+          case 0x2A3E: c.u = d.getUint8(o); break; case 0x4A43: c.hps = d.getUint16(o, true); break; case 0x2A48: c.iss = d.getUint8(o); break;
+          case 0x8840: c.sp = d.getInt16(o, true); break; case 0x2A42: c.col = ICO[d.getUint8(o)]; break; case 0x6870: c.col = cv(d, o) || 'auto'; break;
+          case 0x2A0C: c.hl = d.getUint8(o); break; case 0x4A4F: c.ftc = d.getUint16(o, true); break; case 0x0855: c.spec = !!d.getUint8(o); break;
+          case 0x6A03: c.pic = d.getUint32(o, true); break; case 0x4845: c.pos = d.getInt16(o, true); break; case 0x0800: c.del = !!d.getUint8(o); break; case 0x0801: c.ins = !!d.getUint8(o); break; case 0x6A09: c.sym = [d.getUint16(o, true), d.getUint16(o + 2, true)]; break;
+        }
+      }
+      return c;
+    }
+    function paraProps(p, g) {
+      for (const [op, d, o, n, G] of sprms(g)) switch (op) {
+        case 0x2403: case 0x2461: p.jc = d.getUint8(o); break; case 0x840F: case 0x845E: p.left = d.getInt16(o, true); break; case 0x840E: case 0x845D: p.right = d.getInt16(o, true); break; case 0x8411: case 0x8460: p.first = d.getInt16(o, true); break;
+        case 0x6412: p.line = [d.getInt16(o, true), d.getInt16(o + 2, true)]; break; case 0xA413: p.before = d.getUint16(o, true); break; case 0xA414: p.after = d.getUint16(o, true); break;
+        case 0x2416: p.tab = !!d.getUint8(o); break; case 0x2417: p.ttp = !!d.getUint8(o); break; case 0x6649: p.itap = d.getInt32(o, true); break; case 0x244B: p.inCell = true; break; case 0x244C: p.inTtp = true; break;
+        case 0x2406: p.next = !!d.getUint8(o); break; case 0x2407: p.pbb = !!d.getUint8(o); break; case 0x260A: p.lvl = d.getUint8(o); break; case 0x460B: p.lfo = d.getInt16(o, true); break; case 0x246D: p.ctx = !!d.getUint8(o); break;
+        case 0xC60D: case 0xC615: { p.tabs = { ...p.tabs }; let q = o; const del = G[q++]; for (let i = 0; i < del; i++) delete p.tabs[d.getInt16(q + i * 2, true)]; q += del * (op === 0xC615 ? 4 : 2); const add = G[q++]; for (let i = 0; i < add; i++) p.tabs[d.getInt16(q + i * 2, true)] = G[q + add * 2 + i] & 7; break; }
+        case 0x6645: case 0x6646: { const f = d.getUint32(o, true); if (f + 2 <= Data.length) { const cb = D.getUint16(f, true), h = Data.subarray(f + 2, f + 2 + cb); paraProps(p, h); (p.huge ||= []).push(h); } break; }
+      }
+      return p;
+    }
+    const sCache = {};
+    function styleOf(i) { // gộp chuỗi kế thừa
+      if (sCache[i]) return sCache[i]; const s = styles[i], r = sCache[i] = { pap: {}, chp: chp0() }; if (!s) return r;
+      const b = s.base !== 0xFFF && s.base !== i ? styleOf(s.base) : null; if (b) { r.pap = { ...b.pap }; r.chp = { ...b.chp }; }
+      if (s.kind === 1) { if (s.upx[0]?.length > 2) paraProps(r.pap, s.upx[0].subarray(2)); if (s.upx[1]) charProps(r.chp, s.upx[1], b?.chp); } else if (s.kind === 2 && s.upx[0]) charProps(r.chp, s.upx[0], b?.chp);
+      return r;
+    }
+
+    // Danh sách đánh số
+    const lists = {}, lfos = [];
+    { const [o, l] = fc(73); if (l) {
+      const n = t.getUint16(o, true); let q = o + l; const heads = []; for (let i = 0; i < n; i++) heads.push([t.getInt32(o + 2 + i * 28, true), T[o + 2 + i * 28 + 26] & 1]);
+      const lvl = () => { const a = T[q + 24], b = T[q + 25], r = { start: t.getInt32(q, true), nfc: T[q + 4], follow: T[q + 15] }; r.pap = T.subarray(q + 28, q + 28 + b); r.chp = T.subarray(q + 28 + b, q + 28 + b + a); q += 28 + a + b; const c = t.getUint16(q, true); r.text = ''; for (let i = 0; i < c; i++) { const x = t.getUint16(q + 2 + i * 2, true); r.text += x < 9 ? '%' + (x + 1) : String.fromCharCode(x); } q += 2 + c * 2; return r; };
+      try { for (const [id, simple] of heads) { lists[id] = []; for (let i = 0; i < (simple ? 1 : 9); i++) lists[id].push(lvl()); } } catch (e) { warn.add('đánh số tự động có thể sai'); }
+      const [fo, fl2] = fc(74); if (fl2) { const m = t.getUint32(fo, true); q = fo + 4 + m * 16; try { for (let i = 0; i < m; i++) { const x = { id: t.getInt32(fo + 4 + i * 16, true), over: {} }, c = T[fo + 4 + i * 16 + 12]; lfos.push(x); q += 4; for (let k = 0; k < c; k++) { const st = t.getInt32(q, true), f = t.getUint32(q + 4, true); q += 8; if (f & 32) x.over[f & 15] = { lvl: lvl() }; else if (f & 16) x.over[f & 15] = { start: st }; } } } catch (e) {} }
+    } }
+
+    // Hình vẽ: tra loại hình theo mã
+    const shapes = {}; { const [o, l] = fc(50); if (l) { const walk = (a, z, cur) => { while (a + 8 <= z) { const v = t.getUint16(a, true), ty = t.getUint16(a + 2, true), n = t.getUint32(a + 4, true), b = a + 8, e = Math.min(z, b + n); if (ty === 0xF004) { const s = {}; walk(b, e, s); if (s.id) shapes[s.id] = s; } else if (ty === 0xF00A && cur) { cur.type = v >> 4; cur.id = t.getUint32(b, true); cur.flip = t.getUint32(b + 4, true) & 0xC0; } else if ((ty === 0xF00B || ty === 0xF122) && cur) { for (let i = 0; i < v >> 4 && b + i * 6 + 6 <= e; i++) { const id = t.getUint16(b + i * 6, true) & 0x3FFF, x = t.getUint32(b + i * 6 + 2, true); if (id === 0x1CB) cur.lw = x; if (id === 0x38F) cur.ah = x; if (id === 0x390) cur.rh = x; if (id === 0x392) cur.rv = x; } } else if ((v & 15) === 15) walk(b, e, cur); a = b + n; } }; 
+      let a = o; const z = o + l; if (a + 8 <= z) { const n = t.getUint32(a + 4, true); walk(a, a + 8 + n); a += 8 + n; } while (a + 9 <= z) { a += 1; const n = t.getUint32(a + 4, true); walk(a, Math.min(z, a + 8 + n)); a += 8 + n; } } }
+    const spa = [40, 41].map(i => { const p = plc(i, 26), r = {}; if (p) for (let k = 0; k < p.n; k++) { const o = p.at[k], f = t.getUint16(o + 20, true); r[p.cp[k]] = { id: t.getUint32(o, true), x: t.getInt32(o + 4, true), y: t.getInt32(o + 8, true), x2: t.getInt32(o + 12, true), y2: t.getInt32(o + 16, true), bx: f >> 1 & 3, by: f >> 3 & 3 }; } return r; });
+    const media = [];
+    function picture(f) {
+      if (f + 68 > Data.length) return ''; const end = Math.min(Data.length, f + D.getUint32(f, true)), sx = D.getUint16(f + 0x20, true) || 1000, sy = D.getUint16(f + 0x22, true) || 1000, cx = D.getInt16(f + 0x1C, true) * sx / 1000 * 635 | 0, cy = D.getInt16(f + 0x1E, true) * sy / 1000 * 635 | 0; let hit = null;
+      const walk = (a, z) => { while (a + 8 <= z && !hit) { const v = D.getUint16(a, true), ty = D.getUint16(a + 2, true), n = D.getUint32(a + 4, true), b = a + 8; if (ty === 0xF01D || ty === 0xF01E || ty === 0xF02A) { const two = [0x46B, 0x6E3, 0x6E1].includes(v >> 4); hit = { ext: ty === 0xF01E ? 'png' : 'jpeg', d: Data.subarray(b + (two ? 33 : 17), b + n) }; } else if (ty === 0xF007) walk(b + 36 + D.getUint8(b + 33), Math.min(z, b + n)); else if ((v & 15) === 15) walk(b, Math.min(z, b + n)); a = b + n; } };
+      walk(f + D.getUint16(f + 4, true) + (D.getInt16(f + 6, true) === 0x66 ? 1 + Data[f + D.getUint16(f + 4, true)] : 0), end);
+      if (!hit || cx <= 0 || cy <= 0) { warn.add('có hình không chuyển được'); return ''; }
+      media.push(hit); const k = media.length;
+      return `<w:drawing><wp:inline><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${k}" name="p${k}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${k}" name="p${k}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIm${k}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>`;
+    }
+    function drawn(cp, hdr) {
+      const s = spa[hdr ? 1 : 0][cp]; if (!s) return ''; const h = shapes[s.id] || {}, pt = x => (x / 20).toFixed(2) + 'pt';
+      if (h.type !== 20 && h.type !== 32) { warn.add('có hình vẽ hoặc khung chữ không chuyển được'); return ''; }
+      const rh = h.rh != null ? ['margin', 'page', 'text', 'char'][h.rh] : ['margin', 'page', 'text'][s.bx], rv = h.rv != null ? ['margin', 'page', 'text', 'line'][h.rv] : ['margin', 'page', 'text'][s.by], al = ['', 'left', 'center', 'right'][h.ah || 0];
+      return `<w:pict><v:shape type="#_x0000_t32" strokeweight="${((h.lw ?? 9525) / 12700).toFixed(2)}pt" style="position:absolute;margin-left:${pt(s.x)};margin-top:${pt(s.y)};width:${pt(s.x2 - s.x)};height:${pt(s.y2 - s.y)}${al ? ';mso-position-horizontal:' + al : ''};mso-position-horizontal-relative:${rh};mso-position-vertical-relative:${rv}"/></w:pict>`;
+    }
+
+    // ----- Xuất XML -----
+    const on = (k, v) => v ? `<w:${k}/>` : '';
+    const rPr = c => { const f = fonts[c.ftc] || 'Times New Roman'; return `<w:rPr><w:rFonts w:ascii="${esc(f)}" w:hAnsi="${esc(f)}" w:cs="${esc(f)}"/>${on('b', c.b)}${on('i', c.i)}${on('caps', c.caps)}${on('smallCaps', c.sm)}${on('strike', c.strike)}${c.col && c.col !== 'auto' ? `<w:color w:val="${c.col}"/>` : ''}${c.sp ? `<w:spacing w:val="${c.sp}"/>` : ''}<w:sz w:val="${c.hps || 20}"/>${c.hl && HL[c.hl] ? `<w:highlight w:val="${HL[c.hl]}"/>` : ''}${c.u ? '<w:u w:val="single"/>' : ''}${c.iss ? `<w:vertAlign w:val="${c.iss === 1 ? 'superscript' : 'subscript'}"/>` : ''}</w:rPr>`; };
+    function pPr(p, more = '') {
+      const tabs = Object.entries(p.tabs || {}), num = p.lfo > 0 && p.lfo <= lfos.length && lists[lfos[p.lfo - 1].id], f = p.first || 0;
+      return `<w:pPr>${on('keepNext', p.next)}${on('pageBreakBefore', p.pbb)}${num ? `<w:numPr><w:ilvl w:val="${Math.min(p.lvl || 0, 8)}"/><w:numId w:val="${p.lfo}"/></w:numPr>` : ''}${tabs.length ? '<w:tabs>' + tabs.map(([k, v]) => `<w:tab w:val="${['left', 'center', 'right', 'decimal'][v] || 'left'}" w:pos="${k}"/>`).join('') + '</w:tabs>' : ''}<w:spacing w:before="${p.before || 0}" w:after="${p.after || 0}"${p.line ? p.line[1] ? ` w:line="${p.line[0]}" w:lineRule="auto"` : p.line[0] < 0 ? ` w:line="${-p.line[0]}" w:lineRule="exact"` : p.line[0] ? ` w:line="${p.line[0]}" w:lineRule="atLeast"` : '' : ''}/><w:ind w:left="${p.left || 0}" w:right="${p.right || 0}" ${f < 0 ? `w:hanging="${-f}"` : `w:firstLine="${f}"`}/>${on('contextualSpacing', p.ctx)}<w:jc w:val="${['left', 'center', 'right', 'both', 'both', 'both'][p.jc || 0] || 'both'}"/>${more}</w:pPr>`;
+    }
+    const levelOf = p => { const x = p.lfo > 0 && lfos[p.lfo - 1]; if (!x) return null; const i = Math.min(p.lvl || 0, 8); return x.over[i]?.lvl || lists[x.id]?.[i] || null; };
+    function paraAt(a, z) { // thuộc tính đoạn [a, z): z-1 là dấu kết đoạn
+      const r = find(papx, fcOf[z - 1]) || { istd: 0, g: null }, s = styleOf(r.istd), direct = [r.g, extra(prmOf[z - 1])].filter(Boolean), probe = { ...s.pap }; direct.forEach(g => paraProps(probe, g));
+      const p = { ...s.pap }, l = levelOf(probe); if (l) paraProps(p, l.pap); direct.forEach(g => paraProps(p, g)); p.g = direct; p.sty = s; return p;
+    }
+    const chars = (cp, sty) => { const r = find(chpx, fcOf[cp]), c = { ...sty.chp }; let b = sty.chp; if (r?.g) { for (const [op, d, o] of sprms(r.g)) if (op === 0x4A30) { const q = styles[d.getUint16(o, true)]; if (q?.kind === 2) { const chain = []; for (let x = q, n = 0; x && n < 10; x = x.base !== 0xFFF ? styles[x.base] : null, n++) if (x.kind === 2 && x.upx[0]) chain.unshift(x.upx[0]); chain.forEach(g => charProps(c, g, sty.chp)); b = { ...c }; } } charProps(c, r.g, b); } const e = extra(prmOf[cp]); if (e) charProps(c, e, b); return [c, r]; };
+    let fieldWarn = false;
+    function runs(a, z, p, base, hdr) {
+      let out = '', i = a; const field = [];
+      while (i < z) {
+        const [c, r] = chars(i, p.sty); let j = i + 1; while (j < z && r && fcOf[j] >= r.a && fcOf[j] < r.z && fcOf[j] === fcOf[j - 1] + (fcOf[j] - fcOf[j - 1]) && prmOf[j] === prmOf[i]) j++; if (!r) j = z;
+        if (c.ins || c.del) warn.add('còn dấu vết chỉnh sửa (Track Changes)');
+        let body = '', buf = ''; const flush = () => { if (buf) body += `<w:t xml:space="preserve">${esc(buf)}</w:t>`; buf = ''; }, hidden = () => c.hide || c.del || field.some(f => !f.show);
+        for (; i < j; i++) {
+          const ch = text[i];
+          if (ch === 0x13) { flush(); field.push({ code: '', show: false }); continue; }
+          if (ch === 0x14) { const f = field[field.length - 1]; if (f) { f.show = true; f.page = /\b(PAGE|NUMPAGES)\b/.exec(f.code)?.[1]; if (hdr && f.page) { flush(); body += `</w:r><w:r>${rPr(c)}<w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> ${f.page} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r>${rPr(c)}<w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/>`; f.show = false; } } continue; }
+          if (ch === 0x15) { const f = field.pop(); if (f && hdr && !f.page && /\bPAGE\b/.test(f.code)) { flush(); body += `</w:r><w:r>${rPr(c)}<w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/>`; } continue; }
+          const f = field[field.length - 1]; if (f && !f.show && f.page == null) { f.code += String.fromCharCode(ch); continue; } if (hidden()) continue;
+          if (ch === 9) { flush(); body += '<w:tab/>'; } else if (ch === 11) { flush(); body += '<w:br/>'; } else if (ch === 12) { flush(); body += '<w:br w:type="page"/>'; } else if (ch === 14) { flush(); body += '<w:br/>'; }
+          else if (c.spec && ch === 1) { flush(); if (c.pic != null) body += picture(c.pic); } else if (c.spec && ch === 8) { flush(); body += drawn(i - base, hdr); } else if (c.sym && c.spec && ch === 0x28) { const x = c.sym[1] & 0xFF; buf += { 0xB7: '•', 0xA7: '■', 0xD8: '→', 0xFC: '-', 0xA8: '□', 0x6F: '□', 0xFE: '■' }[x] || '•'; }
+          else if (ch === 30) buf += '-'; else if (ch === 31 || ch < 32 || ch === 0xFFFF) continue; else buf += String.fromCharCode(ch);
+        }
+        flush(); if (body) out += `<w:r>${rPr(c)}${body}</w:r>`;
+      }
+      return out;
+    }
+    const mark = (z, p) => rPr(chars(z - 1, p.sty)[0]);
+
+    // Dòng bảng
+    const edge = (d, o, neu) => { const ty = d.getUint8(o + (neu ? 5 : 1)), sz = d.getUint8(o + (neu ? 4 : 0)); if (d.getUint32(o, true) === 0xFFFFFFFF) return null; return ty && ty !== 255 ? { ty, sz: sz || 4, col: neu ? cv(d, o) || 'auto' : ICO[d.getUint8(o + 2)] || 'auto' } : { ty: 0 }; };
+    function rowProps(p) {
+      const r = { x: [0], tc: [], gap: 108, tb: null, jc: 0 }, set = (i, k, v) => { if (r.tc[i]) r.tc[i][k] = v; };
+      for (const g of [...p.g, ...(p.huge || [])]) for (const [op, d, o, n, G] of sprms(g)) switch (op) {
+        case 0xD608: { const m = G[o]; r.x = []; for (let i = 0; i <= m; i++) r.x.push(d.getInt16(o + 1 + i * 2, true)); r.tc = []; const q = o + 1 + (m + 1) * 2; for (let i = 0; i < m; i++) { const c = q + i * 20, has = c + 20 <= o + n, f = has ? d.getUint16(c, true) : 0; r.tc.push({ hm: f & 2, hf: f & 1, vm: f & 32, vr: f & 64, va: f >> 7 & 3, b: has ? [0, 1, 2, 3].map(k => edge(d, c + 4 + k * 4, false)) : [null, null, null, null] }); } break; }
+        case 0x9602: r.gap = d.getInt16(o, true); break; case 0x5400: case 0x548A: r.jc = d.getUint16(o, true); break; case 0x9407: r.h = d.getInt16(o, true); break; case 0x3403: case 0x3466: r.cant = !!d.getUint8(o); break; case 0x3404: r.head = !!d.getUint8(o); break;
+        case 0xD605: r.tb = [0, 1, 2, 3, 4, 5].map(k => edge(d, o + k * 4, false)); break; case 0xD613: r.tb = [0, 1, 2, 3, 4, 5].map(k => edge(d, o + k * 8, true)); break;
+        case 0xD612: for (let i = 0; i * 10 + 10 <= n; i++) { const pat = d.getUint16(o + i * 10 + 8, true), col = cv(d, o + i * 10 + (pat === 1 ? 0 : 4)); if (col) set(i, 'sh', col); } break;
+        case 0xD609: for (let i = 0; i * 2 + 2 <= n; i++) { const x = d.getUint16(o + i * 2, true), col = ICO[x >> 5 & 31]; if (x && col && col !== 'auto' && !r.tc[i]?.sh) set(i, 'sh', col); } break;
+        case 0xD620: case 0xD62F: { const e = edge(d, o + 3, op === 0xD62F); for (let i = G[o]; i < G[o + 1]; i++) for (let k = 0; k < 4; k++) if (G[o + 2] & 1 << k && r.tc[i]) r.tc[i].b[k] = e; break; }
+        case 0xD62B: set(G[o], 'vm', G[o + 1] & 1); set(G[o], 'vr', G[o + 1] & 2); break; case 0xD62C: for (let i = G[o]; i < G[o + 1]; i++) set(i, 'va', G[o + 2]); break;
+        case 0xD634: if (G[o + 3] === 3 && G[o + 2] & 2) r.gap = d.getUint16(o + 4, true); break;
+      }
+      return r;
+    }
+    const brd = (k, e) => e && e.ty ? `<w:${k} w:val="${e.ty === 3 ? 'double' : e.ty === 6 ? 'dotted' : e.ty === 7 ? 'dashed' : 'single'}" w:sz="${e.sz}" w:space="0" w:color="${e.col}"/>` : `<w:${k} w:val="nil"/>`;
+    function table(rows) {
+      const all = [...new Set(rows.flatMap(r => r.p.x))].sort((a, b) => a - b), xs = []; for (const x of all) if (!xs.length || x - xs[xs.length - 1] > 20) xs.push(x); const at = x => { let b = 0; xs.forEach((y, i) => { if (Math.abs(y - x) < Math.abs(xs[b] - x)) b = i; }); return b; };
+      const f = rows[0].p; let s = `<w:tbl><w:tblPr><w:tblW w:w="${xs[xs.length - 1] - xs[0]}" w:type="dxa"/>${f.jc ? `<w:jc w:val="${f.jc === 1 ? 'center' : 'right'}"/>` : ''}<w:tblInd w:w="${xs[0] + f.gap}" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="${f.gap}" w:type="dxa"/><w:right w:w="${f.gap}" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${xs.slice(1).map((x, i) => `<w:gridCol w:w="${x - xs[i]}"/>`).join('')}</w:tblGrid>`;
+      rows.forEach((r, ri) => {
+        const p = r.p, before = at(p.x[0]); s += `<w:tr><w:trPr>${before ? `<w:gridBefore w:val="${before}"/>` : ''}${p.h ? `<w:trHeight w:val="${Math.abs(p.h)}"${p.h < 0 ? ' w:hRule="exact"' : ''}/>` : ''}${on('cantSplit', p.cant)}${on('tblHeader', p.head)}</w:trPr>`;
+        for (let i = 0; i < p.tc.length; i++) {
+          const c = p.tc[i]; if (c.hm && !c.hf && i) continue; let j = i + 1, body = r.cells[i] || ''; if (c.hf) while (j < p.tc.length && p.tc[j].hm && !p.tc[j].hf) body += r.cells[j++] || '';
+          const a = at(p.x[i]), z = at(p.x[j]), last = j >= p.tc.length, tb = p.tb || [], pick = (k, d) => c.b[k] && (c.b[k].ty || !p.tb) ? c.b[k] : d || c.b[k];
+          const b = [pick(0, ri ? tb[4] : tb[0]), pick(1, i ? tb[5] : tb[1]), pick(2, ri < rows.length - 1 ? tb[4] : tb[2]), last && p.tc[j - 1].b[3]?.ty ? p.tc[j - 1].b[3] : pick(3, last ? tb[3] : tb[5])];
+          s += `<w:tc><w:tcPr><w:tcW w:w="${p.x[j] - p.x[i]}" w:type="dxa"/>${z - a > 1 ? `<w:gridSpan w:val="${z - a}"/>` : ''}${c.vm || c.vr ? `<w:vMerge${c.vr ? ' w:val="restart"' : ''}/>` : ''}<w:tcBorders>${brd('top', b[0])}${brd('left', b[1])}${brd('bottom', b[2])}${brd('right', b[3])}</w:tcBorders>${c.sh ? `<w:shd w:val="clear" w:color="auto" w:fill="${c.sh}"/>` : ''}<w:vAlign w:val="${['top', 'center', 'bottom'][c.va] || 'top'}"/></w:tcPr>${body || '<w:p/>'}</w:tc>`;
+        }
+        s += '</w:tr>';
+      });
+      return s + '</w:tbl>';
+    }
+    // Duyệt một đoạn văn bản [a, z), ends: vị trí dấu ngắt phần -> sectPr
+    function story(a, z, base, ends, hdr) {
+      let out = '', rows = [], cells = [], cell = '', s = a; const done = () => { if (rows.length) { out += table(rows); rows = []; } };
+      for (let i = a; i < z; i++) {
+        const ch = text[i], sect = ends && ends[i]; if (ch !== 13 && ch !== 7 && !sect && i !== z - 1) continue;
+        const tail = ch === 13 || ch === 7 || (ch === 12 && sect), p = paraAt(s, i + 1);
+        if (p.ttp && ch === 7) { const r = rowProps(p); if (r.tc.length) rows.push({ p: r, cells }); cells = []; cell = ''; s = i + 1; continue; }
+        if ((p.itap || 0) > 1) { warn.add('có bảng lồng trong bảng'); if (p.inTtp) { s = i + 1; continue; } }
+        const inT = p.tab && (ch === 7 || ch === 13);
+        if (!inT) done();
+        const x = `<w:p>${pPr(p, mark(i + 1, p) + (sect || ''))}${runs(s, tail ? i : i + 1, p, base, hdr)}</w:p>`;
+        if (inT) { cell += x; if (ch === 7) { cells.push(cell); cell = ''; } } else out += x;
+        s = i + 1;
+      }
+      done(); return out;
+    }
+
+    // Phần (section), đầu trang, chân trang
+    const hd = plc(11, 0), hb = ccp[0] + ccp[1], hdrs = [], ends = {}; let final = '', titleAny = false; const sed = plc(6, 12), prev = {};
+    const hstory = (k, tag) => { if (!hd || k + 1 >= hd.cp.length) return null; const a = hb + hd.cp[k], z = hb + hd.cp[k + 1]; if (z - a < 1) return null; const x = story(a, Math.max(a + 1, z - 1), hb, null, true); hdrs.push({ tag, x }); return hdrs.length; };
+    for (let k = 0; k < (sed ? sed.n : 1); k++) {
+      const q = { w: 12240, h: 15840, l: 1800, r: 1800, t: 1440, b: 1440, ht: 720, hb: 720, bkc: 2 }, f = sed ? t.getUint32(sed.at[k] + 2, true) : 0xFFFFFFFF;
+      if (f !== 0xFFFFFFFF && f + 2 < W.length) for (const [op, d, o] of sprms(W.subarray(f + 2, f + 2 + w.getUint16(f, true)))) { const u = () => d.getUint16(o, true); switch (op) { case 0xB01F: q.w = u(); break; case 0xB020: q.h = u(); break; case 0xB021: q.l = u(); break; case 0xB022: q.r = u(); break; case 0x9023: q.t = Math.abs(d.getInt16(o, true)); break; case 0x9024: q.b = Math.abs(d.getInt16(o, true)); break; case 0xB017: q.ht = u(); break; case 0xB018: q.hb = u(); break; case 0x3009: q.bkc = d.getUint8(o); break; case 0x300A: q.title = !!d.getUint8(o); break; case 0x500B: if (u() > 0) warn.add('có phần chia cột'); break; } }
+      let refs = ''; for (const [off, tag, type] of [[1, 'header', 'default'], [3, 'footer', 'default'], [4, 'header', 'first'], [5, 'footer', 'first']]) { const id = hstory(6 + k * 6 + off, tag) || prev[off]; if (id) { prev[off] = id; if (type !== 'first' || q.title) refs += `<w:${tag}Reference w:type="${type}" r:id="rHd${id}"/>`; } }
+      const x = `<w:sectPr>${refs}<w:type w:val="${q.bkc ? 'nextPage' : 'continuous'}"/><w:pgSz w:w="${q.w}" w:h="${q.h}"${q.w > q.h ? ' w:orient="landscape"' : ''}/><w:pgMar w:top="${q.t}" w:right="${q.r}" w:bottom="${q.b}" w:left="${q.l}" w:header="${q.ht}" w:footer="${q.hb}" w:gutter="0"/>${on('titlePg', q.title)}</w:sectPr>`;
+      if (!sed || k === sed.n - 1) final = x; else ends[sed.cp[k + 1] - 1] = x;
+    }
+    const body = story(0, ccp[0], 0, ends, false);
+
+    const ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:v="urn:schemas-microsoft-com:vml"', H = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+    const NFC = { 0: 'decimal', 1: 'upperRoman', 2: 'lowerRoman', 3: 'upperLetter', 4: 'lowerLetter', 22: 'decimalZero', 23: 'bullet', 255: 'none' };
+    const lvlXml = (l, i) => { const c = charProps({}, l.chp), bullet = l.nfc === 23; return `<w:lvl w:ilvl="${i}"><w:start w:val="${l.start}"/><w:numFmt w:val="${NFC[l.nfc] || 'decimal'}"/><w:suff w:val="${['tab', 'space', 'nothing'][l.follow] || 'tab'}"/><w:lvlText w:val="${esc(l.text)}"/><w:rPr>${c.b != null ? `<w:b w:val="${c.b ? 1 : 0}"/>` : ''}${c.i != null ? `<w:i w:val="${c.i ? 1 : 0}"/>` : ''}${c.hps ? `<w:sz w:val="${c.hps}"/>` : ''}${c.u != null ? `<w:u w:val="${c.u ? 'single' : 'none'}"/>` : ''}</w:rPr></w:lvl>`; };
+    const ids = Object.keys(lists), numXml = `${H}<w:numbering ${ns}>${ids.map((id, n) => `<w:abstractNum w:abstractNumId="${n}">${lists[id].map(lvlXml).join('')}</w:abstractNum>`).join('')}${lfos.map((x, i) => ids.includes(String(x.id)) ? `<w:num w:numId="${i + 1}"><w:abstractNumId w:val="${ids.indexOf(String(x.id))}"/>${Object.entries(x.over).map(([k, v]) => `<w:lvlOverride w:ilvl="${k}">${v.lvl ? lvlXml(v.lvl, k) : `<w:startOverride w:val="${v.start}"/>`}</w:lvlOverride>`).join('')}</w:num>` : '').join('')}</w:numbering>`;
+    const zip = new (libs().JSZip)(), R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/', rel = l => `${H}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${l}</Relationships>`, one = (id, ty, tg) => `<Relationship Id="${id}" Type="${R}${ty}" Target="${tg}"/>`, CT = 'application/vnd.openxmlformats-officedocument.wordprocessingml.';
+    const pics = media.map((m, i) => one('rIm' + (i + 1), 'image', `media/p${i + 1}.${m.ext}`)).join('');
+    zip.file('[Content_Types].xml', `${H}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="${CT}document.main+xml"/><Override PartName="/word/styles.xml" ContentType="${CT}styles+xml"/><Override PartName="/word/settings.xml" ContentType="${CT}settings+xml"/><Override PartName="/word/numbering.xml" ContentType="${CT}numbering+xml"/>${hdrs.map((h, i) => `<Override PartName="/word/${h.tag}${i + 1}.xml" ContentType="${CT}${h.tag}+xml"/>`).join('')}</Types>`);
+    zip.file('_rels/.rels', rel(one('rId1', 'officeDocument', 'word/document.xml')));
+    zip.file('word/_rels/document.xml.rels', rel(one('rS', 'styles', 'styles.xml') + one('rT', 'settings', 'settings.xml') + one('rN', 'numbering', 'numbering.xml') + hdrs.map((h, i) => one('rHd' + (i + 1), h.tag, `${h.tag}${i + 1}.xml`)).join('') + pics));
+    zip.file('word/document.xml', `${H}<w:document ${ns}><w:body>${body}${final}</w:body></w:document>`);
+    zip.file('word/styles.xml', `${H}<w:styles ${ns}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="20"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>`);
+    zip.file('word/settings.xml', `${H}<w:settings ${ns}><w:defaultTabStop w:val="720"/></w:settings>`); zip.file('word/numbering.xml', numXml);
+    hdrs.forEach((h, i) => { zip.file(`word/${h.tag}${i + 1}.xml`, `${H}<w:${h.tag === 'header' ? 'hdr' : 'ftr'} ${ns}>${h.x || '<w:p/>'}</w:${h.tag === 'header' ? 'hdr' : 'ftr'}>`); if (pics) zip.file(`word/_rels/${h.tag}${i + 1}.xml.rels`, rel(pics)); });
+    media.forEach((m, i) => zip.file(`word/media/p${i + 1}.${m.ext}`, m.d));
+    return { bytes: await zip.generateAsync({ type: 'uint8array' }), warn: [...warn] };
+  };
+})();
+
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const HOME = 'https://vanban.cantho.gov.vn/qlvbdh_hgi/main';
 
@@ -852,9 +1109,9 @@ footer{background:#fff;border-top:.07em solid #d9e0e7;padding:.7em .9em calc(.7e
 header small{font-weight:400;opacity:.7;font-size:.8em}
 </style><div class="root">
 <div id="news" role="status" hidden><span id="newsText"></span><button id="newsClose" aria-label="Đóng thông báo">×</button></div><button id="fab" class="red" hidden></button><div id="toast" role="status" hidden></div>
-<div id="panel" hidden><header><span>Trình ký <small>1.2.1</small></span><button id="close">Đóng</button></header><div id="body">
+<div id="panel" hidden><header><span>Trình ký <small>1.3.0</small></span><button id="close">Đóng</button></header><div id="body">
   <div class="box"><div class="row"><h2>1. Tệp ký số</h2><button id="pickMain">Chọn file Word</button></div>
-    <p class="hint">Chọn .docx, app tự chuyển sang PDF. Cần đúng tuyệt đối thì chọn PDF xuất từ app Word. Không thấy file mới: bấm Duyệt → Tải về.</p><p id="warn" class="err" hidden></p><label class="check" id="plainWrap" hidden><input type="checkbox" id="plain"><span>File có chữ tô màu. Bỏ màu tô trong PDF</span></label><div id="main"></div></div>
+    <p class="hint">Chọn file .docx hoặc .doc, app tự chuyển sang PDF. Cần đúng tuyệt đối thì chọn PDF xuất từ app Word. Không thấy file mới: bấm Duyệt → Tải về.</p><p id="warn" class="err" hidden></p><label class="check" id="plainWrap" hidden><input type="checkbox" id="plain"><span>File có chữ tô màu. Bỏ màu tô trong PDF</span></label><div id="main"></div></div>
   <div class="box"><div class="row"><h2>2. Tệp khác</h2><button id="pickExtra">+ Thêm file</button></div>
     <p class="hint">File Word gốc được thêm sẵn. Bấm + để kèm thêm file.</p><div id="extras"></div></div>
   <div class="box"><label>Trích yếu<textarea id="summary" rows="3"></textarea></label>
@@ -973,19 +1230,20 @@ $('inMain').onchange = async e => {
   say('');
   // Nhận loại theo nội dung, vì file tải từ app khác có khi sai hoặc thiếu đuôi.
   const head = new Uint8Array(await f.slice(0, 1024).arrayBuffer()), sig4 = [...head.slice(0, 4)].map(x => x.toString(16).padStart(2, '0')).join('');
-  const isPdf = String.fromCharCode(...head).includes('%PDF-'), word = !isPdf && sig4 === '504b0304';
-  if (sig4 === 'd0cf11e0') return say('Đây là file Word đời cũ (.doc), iPhone không tự chuyển được. Mở bằng app Word → lưu bản sao thành .docx hoặc xuất PDF, rồi chọn lại.', true);
-  if (!word && !isPdf) return say('File này không phải Word (.docx) hoặc PDF.', true);
+  const isPdf = String.fromCharCode(...head).includes('%PDF-'), word = !isPdf && /^(504b0304|d0cf11e0)$/.test(sig4);
+  const old = sig4 === 'd0cf11e0'; // .doc đời cũ
+  if (!word && !isPdf) return say('File này không phải Word hoặc PDF.', true);
   if (f.size > MAX) return say('File lớn hơn 130MB.', true);
   lock(word ? 'Đang chuyển sang PDF' : 'Đang mở PDF', f.name); await sleep(50);
   try {
-    const raw = new Uint8Array(await f.arrayBuffer()), made = word ? await wordToPdf(raw, false) : null, bytes = made ? made.bytes : raw;
+    const raw = new Uint8Array(await f.arrayBuffer()), conv = old ? await docToDocx(raw) : null, src = conv ? conv.bytes : raw, made = word ? await wordToPdf(src, false) : null, bytes = made ? made.bytes : raw;
+    if (conv) made.warn = [...new Set(['file .doc đời cũ, bố cục có thể lệch nhiều hơn .docx', ...conv.warn, ...made.warn])];
     await preview(bytes);
     $('plain').checked = false; $('plainWrap').hidden = !made?.marked;
-    main = { sign: made?.sign, raw: word ? raw : null, name: f.name.replace(/\.(docx?|pdf|zip)$/i, '') + '.pdf', from: word ? f.name : '', bytes };
+    main = { sign: made?.sign, raw: word ? src : null, name: f.name.replace(/\.(docx?|pdf|zip)$/i, '') + '.pdf', from: word ? f.name : '', bytes };
     $('warn').hidden = !made?.warn.length; $('warn').textContent = made?.warn.length ? 'Cần xem kỹ PDF bên dưới: ' + made.warn.join('; ') + '.' : '';
     extras = extras.filter(x => !x.auto);
-    if (word) { const g = new File([raw], f.name.replace(/\.(docx?|zip)$/i, '') + '.docx', { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }); g.auto = true; extras.unshift(g); await readSummary(g); }
+    if (word) { const g = new File([raw], f.name.replace(/\.(docx?|zip)$/i, '') + (old ? '.doc' : '.docx'), { type: old ? 'application/msword' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }); g.auto = true; extras.unshift(g); await readSummary(g, src); }
     sig = null; $('clearSig').hidden = true; $('sigBox').hidden = false; showFiles();
   } catch (x) { say('Không mở được file: ' + (/encrypt/i.test(x.message) ? 'file có đặt mật khẩu' : x.message), true); }
   lock();
@@ -1007,12 +1265,13 @@ $('inExtra').onchange = async e => {
     if (!extras.some(x => x.name === f.name && x.size === f.size)) extras.push(f);
   }
   showFiles();
-  const d = extras.find(f => /\.docx$/i.test(f.name));
+  const d = extras.find(f => /\.docx?$/i.test(f.name));
   if (d && !$('summary').value.trim()) await readSummary(d);
 };
-async function readSummary(d) {
+async function readSummary(d, bytes) {
     try {
-      info = await docxInfo(await d.arrayBuffer());
+      if (!bytes) { bytes = new Uint8Array(await d.arrayBuffer()); if (bytes[0] === 0xD0) bytes = (await docToDocx(bytes)).bytes; }
+      info = await docxInfo(bytes);
       $('summary').value = info.summary; $('withType').checked = false;
       $('typeWrap').hidden = !info.type || info.type === 'CÔNG VĂN'; $('typeText').textContent = `Kèm chữ “${typeName()}” ở đầu`;
       guessType(); if (!info.summary) say('Không tìm thấy trích yếu trong file, bạn tự nhập nhé.');
@@ -1160,7 +1419,7 @@ $('go').onclick = async () => {
 scale(); document.body.append(host);
 
 // ---------- Báo có bản mới (chỉ tải số phiên bản, không gửi gì đi; cập nhật do người dùng bấm trong Userscripts) ----------
-const VERSION = '1.2.1', META = 'https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky.meta.js';
+const VERSION = '1.3.0', META = 'https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky.meta.js';
 const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
 try {
   if (typeof GM.xmlHttpRequest === 'function') GM.xmlHttpRequest({ method: 'GET', url: META + '?t=' + Math.floor(Date.now() / 6e5), onload: r => {
