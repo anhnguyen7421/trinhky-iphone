@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Trình ký Cần Thơ
 // @description  Thêm nút Thiết lập vào trang quản lý văn bản. Mã xác thực và nút Trình ký do người dùng tự làm.
-// @version      1.4.0
+// @version      1.4.1
 // @match        https://vanban.cantho.gov.vn/*
 // @match        https://login.cantho.gov.vn/*
 // @grant        GM.getValue
@@ -170,18 +170,23 @@ let LIBS = null, FONTS = null, libWait = null;
 const LIB_URL = 'https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky-lib-db3006fa1e.js', LIB_SHA = 'db3006fa1e2dca9fba4b5d242322692a40073ab5f2619918441856758bc4f5c6';
 function libs() { if (!LIBS) throw new Error('chưa tải xong phần chuyển PDF'); return LIBS; }
 async function getLib(how) {
-  if (how < 2) { const r = await fetch(LIB_URL, { cache: how ? 'reload' : 'force-cache', credentials: 'omit', referrerPolicy: 'no-referrer' }); if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }
+  if (how === 0) { const c = await caches.open('trinhky'), r = await c.match(LIB_URL); return r ? r.arrayBuffer() : null; } // bản đã lưu trong máy
+  if (how < 3) { const r = await fetch(LIB_URL, { cache: how === 1 ? 'default' : 'reload', credentials: 'omit', referrerPolicy: 'no-referrer' }); if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }
   return new Promise((ok, no) => GM.xmlHttpRequest({ method: 'GET', url: LIB_URL, onload: r => ok(new TextEncoder().encode(String(r.responseText || '')).buffer), onerror: no, ontimeout: no }));
+}
+async function keepLib(b) {
+  const c = await caches.open('trinhky'); for (const k of await c.keys()) if (k.url !== LIB_URL) await c.delete(k);
+  await c.put(LIB_URL, new Response(b));
 }
 // Chỉ chạy khi nội dung tải về đúng từng byte với bản đã ghi mã kiểm tra ở trên.
 function needLibs() {
   if (LIBS) return Promise.resolve();
   return libWait ||= (async () => {
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 4; i++) {
       try {
-        const b = await getLib(i), h = [...new Uint8Array(await crypto.subtle.digest('SHA-256', b))].map(x => x.toString(16).padStart(2, '0')).join('');
+        const b = await getLib(i); if (!b) continue; const h = [...new Uint8Array(await crypto.subtle.digest('SHA-256', b))].map(x => x.toString(16).padStart(2, '0')).join('');
         if (h !== LIB_SHA) continue;
-        LIBS = new Function(new TextDecoder().decode(b))(); FONTS = LIBS.fonts; return;
+        LIBS = new Function(new TextDecoder().decode(b))(); FONTS = LIBS.fonts; if (i) keepLib(b).catch(() => {}); return;
       } catch (e) {}
     }
     libWait = null; throw new Error('chưa tải được phần chuyển PDF, kiểm tra mạng rồi thử lại');
@@ -290,7 +295,7 @@ const wordToPdf = (() => {
   const all = (n, name) => [...n.getElementsByTagNameNS(W, name)];
   const any = (n, name) => [...n.getElementsByTagName('*')].filter(e => e.localName === name);
   const el = (doc, name, attrs = {}) => { const e = doc.createElementNS(W, 'w:' + name); for (const k in attrs) e.setAttributeNS(W, 'w:' + k, attrs[k]); return e; };
-  const BREAK = '\uE004', PAGE = '\uE000', PAGES = '\uE001', TAB = '\uE003', PARA = 0xF0000, LINE = 0xE100;
+  const BREAK = '\uE004', PAGE = '\uE000', PAGES = '\uE001', TAB = '\uE003', PARA = 0xF0000, LINE = 0xE100, CHAR = 0xF1000;
   const PT = 96 / 72;
 
   // ----- Sửa XML trước khi dàn trang -----
@@ -305,14 +310,15 @@ const wordToPdf = (() => {
       pr.append(m);
     }
     if (isHeader) fields(doc);
-    spacing(doc);
+    spacing(doc); charSpacing(doc, ctx);
     // Đoạn không ghi kiểu thì dùng kiểu mặc định (thường là Normal).
     if (ctx.defaultStyle) for (const p of all(doc, 'p')) { let pr = kid(p, 'pPr'); if (!pr) { pr = el(doc, 'pPr'); p.prepend(pr); } if (!kid(pr, 'pStyle')) pr.prepend(el(doc, 'pStyle', { val: ctx.defaultStyle })); }
     if (!isHeader) { contextual(doc, ctx); numbering(doc, ctx); }
     tabs(doc, ctx);
     // Đoạn trống vẫn cao một dòng, theo cỡ chữ của dấu xuống đoạn.
     for (const p of all(doc, 'p')) {
-      if ([...p.getElementsByTagName('*')].some(e => /^(t|br|drawing|pict|object|sym)$/.test(e.localName))) continue;
+      const isLine = e => e.localName === 't' && /^[\uE100-\uE8FF]$/.test(e.textContent);
+      if ([...p.getElementsByTagName('*')].some(e => /^(t|br|drawing|pict|object|sym)$/.test(e.localName) && !isLine(e))) continue;
       const run = el(doc, 'r'), mark = kid(kid(p, 'pPr'), 'rPr'), t = el(doc, 't'); t.textContent = '\u200b';
       if (mark) { const c = doc.importNode(mark, true); [...c.children].filter(x => /^(ins|del|rPrChange)$/.test(x.localName)).forEach(x => x.remove()); run.append(c); } run.append(t); p.append(run);
     }
@@ -322,6 +328,28 @@ const wordToPdf = (() => {
     for (const s of all(doc, 'spacing')) {
       const l = val(s, 'line'), r = val(s, 'lineRule');
       if (l && (!r || r === 'auto')) s.setAttributeNS(W, 'w:line', Math.round(l * 1.149));
+    }
+  }
+  // Độ co giãn chữ (Font > Advanced > Spacing, Scale): thư viện dàn trang bỏ qua, nên gắn ký hiệu rồi tự đặt sau.
+  function charSpacing(doc, ctx) {
+    const look = (id, k) => { for (let i = 0; id && ctx.styles[id] && i < 12; i++) { const r = kid(kid(ctx.styles[id], 'rPr'), k); if (r) return r; id = val(kid(ctx.styles[id], 'basedOn')); } return null; };
+    for (const r of all(doc, 'r')) {
+      const t = kid(r, 't'); if (!t || !r.textContent.trim()) continue;
+      let p = r.parentNode; while (p && p.localName !== 'p') p = p.parentNode;
+      const pr = kid(r, 'rPr'), get = k => +val(kid(pr, k) || look(val(kid(pr, 'rStyle')), k) || look(val(kid(kid(p, 'pPr'), 'pStyle')) || ctx.defaultStyle, k) || ctx.defaults && kid(ctx.defaults, k)) || 0;
+      const s = get('spacing') / 20, w = get('w') || 100; if (!s && w === 100) continue;
+      const key = s + '|' + w; let i = ctx.chars.indexOf(key); if (i < 0) i = ctx.chars.push(key) - 1;
+      t.textContent = String.fromCodePoint(CHAR + i) + t.textContent;
+    }
+  }
+  function layChars(box, ctx) {
+    const w = document.createTreeWalker(box, NodeFilter.SHOW_TEXT), todo = [];
+    for (let n; (n = w.nextNode());) { const c = n.data.codePointAt(0); if (c >= CHAR && c < CHAR + ctx.chars.length) todo.push([n, c - CHAR]); }
+    for (const [n, i] of todo) {
+      n.data = n.data.slice(2); if (ctx.chars[i].startsWith('jc')) { const e = document.createElement('span'), g = document.createRange(); g.selectNodeContents(n); const w = g.getBoundingClientRect().width * ctx.chars[i].slice(3); n.before(e); e.append(n); e.style.marginLeft = -w + 'px'; continue; }
+      const e = n.parentElement, [s, sc] = ctx.chars[i].split('|').map(Number); let ls = s;
+      if (sc !== 100) { const c = getComputedStyle(e), F = FONTS[(parseInt(c.fontWeight) >= 600 ? 1 : 0) + (c.fontStyle !== 'normal' ? 2 : 0)].c, t = [...e.textContent]; ls += (sc / 100 - 1) * t.reduce((a, ch) => a + (F[ch.codePointAt(0)] || F[63])[1], 0) / Math.max(1, t.length) / 1000 * parseFloat(c.fontSize) / PT; }
+      e.style.letterSpacing = ls + 'pt';
     }
   }
   const styleProp = (ctx, id, get) => { for (let i = 0; id && ctx.styles[id] && i < 12; i++) { const r = get(kid(ctx.styles[id], 'pPr')); if (r) return r; id = val(kid(ctx.styles[id], 'basedOn')); } return null; };
@@ -459,7 +487,8 @@ const wordToPdf = (() => {
       const suff = val(kid(lvl, 'suff')) || 'tab';
       const run = el(doc, 'r'), rp = el(doc, 'rPr'), tx = el(doc, 't'), seen = new Set();
       for (const s of [kid(lvl, 'rPr'), kid(pr, 'rPr')]) for (const x of s ? [...s.children] : []) if (!seen.has(x.localName) && x.localName !== 'rFonts') { seen.add(x.localName); rp.append(doc.importNode(x, true)); }
-      tx.setAttributeNS(XML, 'xml:space', 'preserve'); tx.textContent = t + (suff === 'space' ? ' ' : ''); run.append(rp, tx);
+      tx.setAttributeNS(XML, 'xml:space', 'preserve'); const jc = val(kid(lvl, 'lvlJc')); let mk = ''; if (t && /^(right|end|center)$/.test(jc)) { const key = 'jc|' + (jc === 'center' ? .5 : 1); let i = ctx.chars.indexOf(key); if (i < 0) i = ctx.chars.push(key) - 1; mk = String.fromCodePoint(CHAR + i); }
+      tx.textContent = mk + t + (suff === 'space' ? ' ' : ''); run.append(rp, tx);
       if (t && suff === 'tab') {
         run.append(el(doc, 'tab'));
         const lt = kid(kid(lvl, 'pPr'), 'tabs'); if (lt && !kid(pr, 'tabs')) pr.append(doc.importNode(lt, true));
@@ -603,7 +632,7 @@ const wordToPdf = (() => {
     const doc = await read('word/document.xml'); if (!doc) throw new Error('File không phải .docx hợp lệ');
     const sty = await read('word/styles.xml'), num = await read('word/numbering.xml');
     const set = await read('word/settings.xml');
-    const ctx = { lines: [], tabs: [], defTab: (+val(set && all(set, 'defaultTabStop')[0]) || 720) / 20, warn: new Set(), styles: {}, num: num?.documentElement };
+    const ctx = { lines: [], tabs: [], chars: [], defaults: sty && kid(kid(all(sty, 'docDefaults')[0], 'rPrDefault'), 'rPr'), defTab: (+val(set && all(set, 'defaultTabStop')[0]) || 720) / 20, warn: new Set(), styles: {}, num: num?.documentElement };
     if (sty) for (const s of all(sty, 'style')) { ctx.styles[val(s, 'styleId')] = s; if (val(s, 'type') === 'paragraph' && val(s, 'default') === '1') ctx.defaultStyle = val(s, 'styleId'); if (val(s, 'type') === 'table' && val(s, 'default') === '1') ctx.defaultTable = val(s, 'styleId'); }
     if (any(doc, 'del').length || any(doc, 'ins').length) ctx.warn.add('còn dấu vết chỉnh sửa (Track Changes)');
     // Chữ tô màu (bút dạ quang): báo cho người dùng, và bỏ khỏi PDF nếu họ chọn.
@@ -627,7 +656,7 @@ const wordToPdf = (() => {
 
     const host = document.createElement('div'); host.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;overflow:hidden;z-index:-1;visibility:hidden';
     const sh = host.attachShadow({ mode: 'open' }), box = document.createElement('div'), base = document.createElement('style');
-    base.textContent = ':host{all:initial}div.w{position:absolute;left:0;top:0;width:3000px;font-family:"Times New Roman","Liberation Serif",serif;color:#000;-webkit-text-size-adjust:none;text-size-adjust:none;line-height:normal;font-kerning:none;font-variant-ligatures:none}section.docx{margin:0!important;box-shadow:none!important}article table,article tr,article td{text-align:left!important}td{padding:0}';
+    base.textContent = ':host{all:initial}div.w{position:absolute;left:0;top:0;width:3000px;font-family:"Times New Roman","Liberation Serif",serif;color:#000;-webkit-text-size-adjust:none;text-size-adjust:none;line-height:1.149;font-kerning:none;font-variant-ligatures:none}section.docx{margin:0!important;box-shadow:none!important}article table,article tr,article td{text-align:left!important}td{padding:0}sub,sup{font-size:.65em!important;line-height:0!important}sub{vertical-align:-.12em}sup{vertical-align:.38em}';
     box.className = 'w'; sh.append(base, box); document.body.append(host);
     try {
       const st = document.createElement('div'); box.before(st);
@@ -652,6 +681,7 @@ const wordToPdf = (() => {
         for (const e of p.querySelectorAll('span')) { const v = getComputedStyle(e).fontSize; e.dataset.fs = v; } for (const e of p.querySelectorAll('span')) e.style.fontSize = e.dataset.fs;
         p.style.fontSize = max + 'px';
       }
+      layChars(box, ctx);
       layTabs(box, ctx);
       const pg = paginate(box); if (pg.splits && (pg.stale || !saved)) ctx.warn.add('app tự tính chỗ ngắt trang, có thể khác Word');
       const secs = [...box.querySelectorAll('section.docx')]; if (!secs.length) throw new Error('File Word không có nội dung');
@@ -847,7 +877,7 @@ const docToDocx = (() => {
         const k = TOG[op]; if (k) { const x = d.getUint8(o); c[k] = x === 0x80 ? !!sty?.[k] : x === 0x81 ? !sty?.[k] : !!x; continue; }
         switch (op) {
           case 0x2A3E: c.u = d.getUint8(o); break; case 0x4A43: c.hps = d.getUint16(o, true); break; case 0x2A48: c.iss = d.getUint8(o); break;
-          case 0x8840: c.sp = d.getInt16(o, true); break; case 0x2A42: c.col = ICO[d.getUint8(o)]; break; case 0x6870: c.col = cv(d, o) || 'auto'; break;
+          case 0x8840: c.sp = d.getInt16(o, true); break; case 0x4852: c.w = d.getUint16(o, true); break; case 0x2A42: c.col = ICO[d.getUint8(o)]; break; case 0x6870: c.col = cv(d, o) || 'auto'; break;
           case 0x2A0C: c.hl = d.getUint8(o); break; case 0x4A4F: c.ftc = d.getUint16(o, true); break; case 0x0855: c.spec = !!d.getUint8(o); break;
           case 0x6A03: c.pic = d.getUint32(o, true); break; case 0x4845: c.pos = d.getInt16(o, true); break; case 0x0800: c.del = !!d.getUint8(o); break; case 0x0801: c.ins = !!d.getUint8(o); break; case 0x6A09: c.sym = [d.getUint16(o, true), d.getUint16(o + 2, true)]; break;
         }
@@ -877,7 +907,7 @@ const docToDocx = (() => {
     const lists = {}, lfos = [];
     { const [o, l] = fc(73); if (l) {
       const n = t.getUint16(o, true); let q = o + l; const heads = []; for (let i = 0; i < n; i++) heads.push([t.getInt32(o + 2 + i * 28, true), T[o + 2 + i * 28 + 26] & 1]);
-      const lvl = () => { const a = T[q + 24], b = T[q + 25], r = { start: t.getInt32(q, true), nfc: T[q + 4], follow: T[q + 15] }; r.pap = T.subarray(q + 28, q + 28 + b); r.chp = T.subarray(q + 28 + b, q + 28 + b + a); q += 28 + a + b; const c = t.getUint16(q, true); r.text = ''; for (let i = 0; i < c; i++) { const x = t.getUint16(q + 2 + i * 2, true); r.text += x < 9 ? '%' + (x + 1) : String.fromCharCode(x); } q += 2 + c * 2; return r; };
+      const lvl = () => { const a = T[q + 24], b = T[q + 25], r = { start: t.getInt32(q, true), nfc: T[q + 4], jc: T[q + 5] & 3, follow: T[q + 15] }; r.pap = T.subarray(q + 28, q + 28 + b); r.chp = T.subarray(q + 28 + b, q + 28 + b + a); q += 28 + a + b; const c = t.getUint16(q, true); r.text = ''; for (let i = 0; i < c; i++) { const x = t.getUint16(q + 2 + i * 2, true); r.text += x < 9 ? '%' + (x + 1) : String.fromCharCode(x); } q += 2 + c * 2; return r; };
       try { for (const [id, simple] of heads) { lists[id] = []; for (let i = 0; i < (simple ? 1 : 9); i++) lists[id].push(lvl()); } } catch (e) { warn.add('đánh số tự động có thể sai'); }
       const [fo, fl2] = fc(74); if (fl2) { const m = t.getUint32(fo, true); q = fo + 4 + m * 16; try { for (let i = 0; i < m; i++) { const x = { id: t.getInt32(fo + 4 + i * 16, true), over: {} }, c = T[fo + 4 + i * 16 + 12]; lfos.push(x); q += 4; for (let k = 0; k < c; k++) { const st = t.getInt32(q, true), f = t.getUint32(q + 4, true); q += 8; if (f & 32) x.over[f & 15] = { lvl: lvl() }; else if (f & 16) x.over[f & 15] = { start: st }; } } } catch (e) {} }
     } }
@@ -904,7 +934,7 @@ const docToDocx = (() => {
 
     // ----- Xuất XML -----
     const on = (k, v) => v ? `<w:${k}/>` : '';
-    const rPr = c => { const f = fonts[c.ftc] || 'Times New Roman'; return `<w:rPr><w:rFonts w:ascii="${esc(f)}" w:hAnsi="${esc(f)}" w:cs="${esc(f)}"/>${on('b', c.b)}${on('i', c.i)}${on('caps', c.caps)}${on('smallCaps', c.sm)}${on('strike', c.strike)}${c.col && c.col !== 'auto' ? `<w:color w:val="${c.col}"/>` : ''}${c.sp ? `<w:spacing w:val="${c.sp}"/>` : ''}<w:sz w:val="${c.hps || 20}"/>${c.hl && HL[c.hl] ? `<w:highlight w:val="${HL[c.hl]}"/>` : ''}${c.u ? '<w:u w:val="single"/>' : ''}${c.iss ? `<w:vertAlign w:val="${c.iss === 1 ? 'superscript' : 'subscript'}"/>` : ''}</w:rPr>`; };
+    const rPr = c => { const f = fonts[c.ftc] || 'Times New Roman'; return `<w:rPr><w:rFonts w:ascii="${esc(f)}" w:hAnsi="${esc(f)}" w:cs="${esc(f)}"/>${on('b', c.b)}${on('i', c.i)}${on('caps', c.caps)}${on('smallCaps', c.sm)}${on('strike', c.strike)}${c.col && c.col !== 'auto' ? `<w:color w:val="${c.col}"/>` : ''}${c.sp ? `<w:spacing w:val="${c.sp}"/>` : ''}${c.w && c.w !== 100 ? `<w:w w:val="${c.w}"/>` : ''}<w:sz w:val="${c.hps || 20}"/>${c.hl && HL[c.hl] ? `<w:highlight w:val="${HL[c.hl]}"/>` : ''}${c.u ? '<w:u w:val="single"/>' : ''}${c.iss ? `<w:vertAlign w:val="${c.iss === 1 ? 'superscript' : 'subscript'}"/>` : ''}</w:rPr>`; };
     function pPr(p, more = '') {
       const tabs = Object.entries(p.tabs || {}), num = p.lfo > 0 && p.lfo <= lfos.length && lists[lfos[p.lfo - 1].id], f = p.first || 0;
       return `<w:pPr>${on('keepNext', p.next)}${on('pageBreakBefore', p.pbb)}${num ? `<w:numPr><w:ilvl w:val="${Math.min(p.lvl || 0, 8)}"/><w:numId w:val="${p.lfo}"/></w:numPr>` : ''}${tabs.length ? '<w:tabs>' + tabs.map(([k, v]) => `<w:tab w:val="${['left', 'center', 'right', 'decimal'][v] || 'left'}" w:pos="${k}"/>`).join('') + '</w:tabs>' : ''}<w:spacing w:before="${p.before || 0}" w:after="${p.after || 0}"${p.line ? p.line[1] ? ` w:line="${p.line[0]}" w:lineRule="auto"` : p.line[0] < 0 ? ` w:line="${-p.line[0]}" w:lineRule="exact"` : p.line[0] ? ` w:line="${p.line[0]}" w:lineRule="atLeast"` : '' : ''}/><w:ind w:left="${p.left || 0}" w:right="${p.right || 0}" ${f < 0 ? `w:hanging="${-f}"` : `w:firstLine="${f}"`}/>${on('contextualSpacing', p.ctx)}<w:jc w:val="${['left', 'center', 'right', 'both', 'both', 'both'][p.jc || 0] || 'both'}"/>${more}</w:pPr>`;
@@ -1001,7 +1031,7 @@ const docToDocx = (() => {
 
     const ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:v="urn:schemas-microsoft-com:vml"', H = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
     const NFC = { 0: 'decimal', 1: 'upperRoman', 2: 'lowerRoman', 3: 'upperLetter', 4: 'lowerLetter', 22: 'decimalZero', 23: 'bullet', 255: 'none' };
-    const lvlXml = (l, i) => { const c = charProps({}, l.chp), bullet = l.nfc === 23; return `<w:lvl w:ilvl="${i}"><w:start w:val="${l.start}"/><w:numFmt w:val="${NFC[l.nfc] || 'decimal'}"/><w:suff w:val="${['tab', 'space', 'nothing'][l.follow] || 'tab'}"/><w:lvlText w:val="${esc(l.text)}"/><w:rPr>${c.b != null ? `<w:b w:val="${c.b ? 1 : 0}"/>` : ''}${c.i != null ? `<w:i w:val="${c.i ? 1 : 0}"/>` : ''}${c.hps ? `<w:sz w:val="${c.hps}"/>` : ''}${c.u != null ? `<w:u w:val="${c.u ? 'single' : 'none'}"/>` : ''}</w:rPr></w:lvl>`; };
+    const lvlXml = (l, i) => { const c = charProps({}, l.chp), bullet = l.nfc === 23; return `<w:lvl w:ilvl="${i}"><w:start w:val="${l.start}"/><w:numFmt w:val="${NFC[l.nfc] || 'decimal'}"/><w:suff w:val="${['tab', 'space', 'nothing'][l.follow] || 'tab'}"/><w:lvlText w:val="${esc(l.text)}"/><w:lvlJc w:val="${['left', 'center', 'right'][l.jc] || 'left'}"/><w:rPr>${c.b != null ? `<w:b w:val="${c.b ? 1 : 0}"/>` : ''}${c.i != null ? `<w:i w:val="${c.i ? 1 : 0}"/>` : ''}${c.hps ? `<w:sz w:val="${c.hps}"/>` : ''}${c.u != null ? `<w:u w:val="${c.u ? 'single' : 'none'}"/>` : ''}</w:rPr></w:lvl>`; };
     const ids = Object.keys(lists), numXml = `${H}<w:numbering ${ns}>${ids.map((id, n) => `<w:abstractNum w:abstractNumId="${n}">${lists[id].map(lvlXml).join('')}</w:abstractNum>`).join('')}${lfos.map((x, i) => ids.includes(String(x.id)) ? `<w:num w:numId="${i + 1}"><w:abstractNumId w:val="${ids.indexOf(String(x.id))}"/>${Object.entries(x.over).map(([k, v]) => `<w:lvlOverride w:ilvl="${k}">${v.lvl ? lvlXml(v.lvl, k) : `<w:startOverride w:val="${v.start}"/>`}</w:lvlOverride>`).join('')}</w:num>` : '').join('')}</w:numbering>`;
     const zip = new (libs().JSZip)(), R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/', rel = l => `${H}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${l}</Relationships>`, one = (id, ty, tg) => `<Relationship Id="${id}" Type="${R}${ty}" Target="${tg}"/>`, CT = 'application/vnd.openxmlformats-officedocument.wordprocessingml.';
     const pics = media.map((m, i) => one('rIm' + (i + 1), 'image', `media/p${i + 1}.${m.ext}`)).join('');
@@ -1093,9 +1123,11 @@ footer{background:#fff;border-top:.07em solid #d9e0e7;padding:.7em .9em calc(.7e
 .open{display:block;text-align:center;padding:.8em;background:#fff;border:.07em solid #b9c4d0;border-radius:.6em;color:#1f62ad;text-decoration:none;font-weight:600}
 #news{position:fixed;left:.7em;right:.7em;top:calc(.7em + env(safe-area-inset-top));z-index:2147483000;display:flex;gap:.6em;align-items:center;background:#fff7dd;border:.07em solid #e0c56a;border-radius:.8em;padding:.6em .8em;box-shadow:0 .2em .8em #0003}#news span{flex:1}#news button{border:0;background:none;font-size:1.3em}
 header small{font-weight:400;opacity:.7;font-size:.8em}
+
+#newsGo{background:#b3261e;color:#fff;text-decoration:none;font-weight:600;border-radius:.6em;padding:.5em .8em;white-space:nowrap}
 </style><div class="root">
-<div id="news" role="status" hidden><span id="newsText"></span><button id="newsClose" aria-label="Đóng thông báo">×</button></div><button id="fab" class="red" hidden></button><div id="toast" role="status" hidden></div>
-<div id="panel" hidden><header><span>Trình ký <small>1.4.0</small></span><button id="close">Đóng</button></header><div id="body">
+<div id="news" role="status" hidden><span id="newsText"></span><a id="newsGo" target="_blank" rel="noreferrer">Cập nhật</a><button id="newsClose" aria-label="Đóng thông báo">×</button></div><button id="fab" class="red" hidden></button><div id="toast" role="status" hidden></div>
+<div id="panel" hidden><header><span>Trình ký <small>1.4.1</small></span><button id="close">Đóng</button></header><div id="body">
   <div class="box"><div class="row"><h2>1. Tệp ký số</h2><button id="pickMain">Chọn file Word</button></div>
     <p class="hint">Chọn file .docx hoặc .doc, app tự chuyển sang PDF. Cần đúng tuyệt đối thì chọn PDF xuất từ app Word. Không thấy file mới: bấm Duyệt → Tải về.</p><p id="warn" class="err" hidden></p><label class="check" id="plainWrap" hidden><input type="checkbox" id="plain"><span>File có chữ tô màu. Bỏ màu tô trong PDF</span></label><div id="main"></div></div>
   <div class="box"><div class="row"><h2>2. Tệp khác</h2><button id="pickExtra">+ Thêm file</button></div>
@@ -1409,15 +1441,23 @@ mount(); const early = setInterval(() => { mount(); if (host.isConnected && docu
 for (const ev of ['pageshow', 'DOMContentLoaded', 'load']) addEventListener(ev, mount);
 
 // ---------- Báo có bản mới (chỉ tải số phiên bản, không gửi gì đi; cập nhật do người dùng bấm trong Userscripts) ----------
-const VERSION = '1.4.0', META = 'https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky.meta.js';
+const VERSION = '1.4.1', META = 'https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky.meta.js';
 const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
-try {
-  if (typeof GM.xmlHttpRequest === 'function') GM.xmlHttpRequest({ method: 'GET', url: META + '?t=' + Math.floor(Date.now() / 6e5), onload: r => {
-    const v = (/@version\s+(\d+(?:\.\d+)*)/.exec(String(r.responseText || '')) || [])[1]; if (!v || !newer(v, VERSION)) return;
-    $('news').hidden = false; $('newsText').textContent = `Có bản mới ${v} (đang dùng ${VERSION}). Bấm biểu tượng cạnh thanh địa chỉ → Userscripts → cập nhật, rồi tải lại trang.`;
-  } });
-} catch (e) {}
-$('newsClose').onclick = () => { $('news').hidden = true; };
+let asked = 0, hushed = '';
+async function checkNews() {
+  if (Date.now() - asked < 6e5 || document.hidden) return; asked = Date.now();
+  const url = META + '?t=' + Math.floor(Date.now() / 3e5);
+  let t = ''; try { const r = await fetch(url, { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' }); if (r.ok) t = await r.text(); } catch (e) {}
+  if (!/@version/.test(t) && typeof GM.xmlHttpRequest === 'function') t = await new Promise(ok => { try { GM.xmlHttpRequest({ method: 'GET', url, onload: r => ok(String(r.responseText || '')), onerror: () => ok(''), ontimeout: () => ok('') }); } catch (e) { ok(''); } });
+  const v = (/@version\s+(\d+(?:\.\d+)*)/.exec(t) || [])[1]; if (!v) { asked = Date.now() - 54e4; return; } // mạng lỗi: một phút sau hỏi lại
+  if (!newer(v, VERSION) || v === hushed) return;
+  $('news').hidden = false; $('news').dataset.v = v; $('newsText').textContent = `Có bản mới ${v} (đang dùng ${VERSION}). Bấm Cập nhật, rồi bấm biểu tượng cạnh thanh địa chỉ → Userscripts → cài, quay lại đây và tải lại trang.`;
+  $('newsGo').href = META.replace('.meta.js', '.user.js') + '?v=' + v;
+}
+checkNews(); setInterval(checkNews, 6e4); document.addEventListener('visibilitychange', checkNews); addEventListener('pageshow', checkNews);
+$('newsClose').onclick = () => { $('news').hidden = true; hushed = $('news').dataset.v; };
+// Tải sẵn phần chuyển PDF lúc trang rảnh, để khi chọn file là chạy ngay.
+setTimeout(() => needLibs().catch(() => {}), 2500);
 
 } catch (e) {
   // Hỏng lúc khởi động thì nói ra, không im lặng mất nút.
