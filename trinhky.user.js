@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Trình ký Cần Thơ
 // @description  Thêm nút Thiết lập vào trang quản lý văn bản. Mã xác thực và nút Trình ký do người dùng tự làm.
-// @version      1.3.1
+// @version      1.3.2
 // @match        https://vanban.cantho.gov.vn/*
 // @match        https://login.cantho.gov.vn/*
 // @grant        GM.getValue
@@ -10,7 +10,7 @@
 // @updateURL    https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky.meta.js
 // @downloadURL  https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky.user.js
 // @inject-into  content
-// @run-at       document-end
+// @run-at       document-start
 // @noframes
 // ==/UserScript==
 // Thư viện kèm theo: pdf-lib (MIT), JSZip (MIT hoặc GPLv3), docx-preview (Apache-2.0), phông Liberation Serif (SIL OFL 1.1).
@@ -52,7 +52,7 @@ function bridge(window) {
   }
   const button = text => [...document.querySelectorAll('button,a,input[type=button],input[type=submit]')]
     .find(b => visible(b) && !b.disabled && key(b.value || b.textContent) === text);
-  const menu = () => [...document.querySelectorAll('a')].find(a => key(a.textContent) === 'văn bản đi trung tâm');
+  const menu = () => [...document.querySelectorAll('a')].find(a => /^văn bản đi trung tâm(\s*[([]?\s*\d+\s*\+?\s*[)\]]?)?$/.test(key(a.textContent)));
   const fire = (e, ...ev) => ev.forEach(t => e.dispatchEvent(new Event(t, { bubbles: true })));
   function setValue(e, v) {
     const proto = e.tagName === 'TEXTAREA' ? HTMLTextAreaElement : e.tagName === 'SELECT' ? HTMLSelectElement : HTMLInputElement;
@@ -100,6 +100,7 @@ function bridge(window) {
       });
       return 'ok';
     },
+    hasMenu() { return !!menu(); },
     openForm() { const a = menu(); if (!a) return 'không thấy mục "Văn bản đi trung tâm"'; a.click(); return 'ok'; },
     readForm() {
       const r = { missing: [] };
@@ -1068,6 +1069,24 @@ function findForm(win = window) {
   } catch (e) {} // khung khác địa chỉ: bỏ qua
   return null;
 }
+// Tìm mục menu "Văn bản đi trung tâm" ở trang chính và các khung con.
+function findMenu(win = window) {
+  try {
+    const t = bridge(win);
+    if (t.hasMenu()) return t;
+    for (let i = 0; i < win.frames.length; i++) { const f = findMenu(win.frames[i]); if (f) return f; }
+  } catch (e) {}
+  return null;
+}
+function menuHints(win = window, out = new Set()) {
+  try {
+    for (const a of win.document.querySelectorAll('a,button')) { const t = (a.textContent || a.title || '').replace(/\s+/g, ' ').trim(); if (t && t.length < 50 && /tạo văn bản|trung tâm|văn bản đi|soạn|dự thảo/i.test(t.normalize('NFC'))) out.add(t); }
+    for (let i = 0; i < win.frames.length; i++) menuHints(win.frames[i], out);
+  } catch (e) {}
+  return [...out].slice(0, 12);
+}
+const loginPage = () => [...document.querySelectorAll('input[type=password]')].some(e => e.getClientRects().length);
+const started = Date.now();
 const check = r => { if (r !== 'ok') throw new Error(r || 'Trang không phản hồi'); };
 
 // ---------- Giao diện ----------
@@ -1109,7 +1128,7 @@ footer{background:#fff;border-top:.07em solid #d9e0e7;padding:.7em .9em calc(.7e
 header small{font-weight:400;opacity:.7;font-size:.8em}
 </style><div class="root">
 <div id="news" role="status" hidden><span id="newsText"></span><button id="newsClose" aria-label="Đóng thông báo">×</button></div><button id="fab" class="red" hidden></button><div id="toast" role="status" hidden></div>
-<div id="panel" hidden><header><span>Trình ký <small>1.3.1</small></span><button id="close">Đóng</button></header><div id="body">
+<div id="panel" hidden><header><span>Trình ký <small>1.3.2</small></span><button id="close">Đóng</button></header><div id="body">
   <div class="box"><div class="row"><h2>1. Tệp ký số</h2><button id="pickMain">Chọn file Word</button></div>
     <p class="hint">Chọn file .docx hoặc .doc, app tự chuyển sang PDF. Cần đúng tuyệt đối thì chọn PDF xuất từ app Word. Không thấy file mới: bấm Duyệt → Tải về.</p><p id="warn" class="err" hidden></p><label class="check" id="plainWrap" hidden><input type="checkbox" id="plain"><span>File có chữ tô màu. Bỏ màu tô trong PDF</span></label><div id="main"></div></div>
   <div class="box"><div class="row"><h2>2. Tệp khác</h2><button id="pickExtra">+ Thêm file</button></div>
@@ -1184,24 +1203,24 @@ async function openDoc(waitFirst) {
   let form = findForm();
   try {
     if (!form && waitFirst) form = await until(8, findForm); // trang vừa chuyển sau cú bấm trước
-    if (!form) await until(20, () => document.readyState === 'complete' || findForm());
+    if (!form) await until(12, () => document.readyState === 'complete' || findForm());
     for (let n = 0; n < 3 && !(form = form || findForm()); n++) {
-      if (!await until(10, () => bridge(window).state() !== 'other')) break;
+      if (!await until(12, () => findForm() || findMenu())) break;
       await sleep(n ? 800 : 300); if ((form = findForm())) break;
       // Theo dõi trang có phản ứng không, để không mở trùng hai biểu mẫu.
       let added = 0; const seen = new MutationObserver(l => l.forEach(m => m.addedNodes.forEach(x => { if (x.nodeType === 1 && x !== host) added += 1 + x.getElementsByTagName('*').length; })));
       seen.observe(document.documentElement, { childList: true, subtree: true });
       lock('Đang mở biểu mẫu', n ? 'Trang chưa phản hồi, đang thử lại…' : 'Vui lòng chờ…');
-      store.set('tkAuto', '2'); bridge(window).openForm();
+      store.set('tkAuto', '2'); findMenu()?.openForm();
       form = await until(5, () => findForm() || (added > 3 && 'chờ')); seen.disconnect();
       if (form === 'chờ') { lock('Đang mở biểu mẫu', 'Mạng hơi chậm, biểu mẫu đang tải…'); form = await until(30, findForm); if (!form) break; }
     }
   } catch (e) {}
   opening = false;
   if (form) { store.set('tkAuto', null); store.set('tkTry', null); lock(); return openPanel(); }
-  if (!store.get('tkTry')) { store.set('tkTry', '1'); store.set('tkAuto', '1'); lock('Đang mở biểu mẫu', 'Đang tải lại trang…'); location.reload(); return; }
+  if (!store.get('tkTry')) { store.set('tkTry', '1'); store.set('tkAuto', '1'); lock('Đang mở biểu mẫu', 'Đang tải lại trang…'); if (location.href.split(/[?#]/)[0] === HOME) location.reload(); else location.href = HOME; return; }
   store.set('tkTry', null); store.set('tkAuto', null); lock();
-  toast('Chưa mở được biểu mẫu. Kiểm tra mạng rồi bấm lại nút đỏ.'); setTimeout(() => toast(''), 8000);
+  toast(findMenu() ? 'Chưa mở được biểu mẫu. Kiểm tra mạng rồi bấm lại nút đỏ.' : `Trang chưa có mục “Văn bản đi trung tâm”, nên chưa mở được biểu mẫu. Tải lại trang hoặc đăng nhập lại rồi thử lần nữa. Mục gần giống đang có: ${menuHints().join('; ') || 'không có'}. (bản ${VERSION})`); setTimeout(() => toast(''), findMenu() ? 8000 : 40000);
 }
 $('fab').onclick = () => {
   if (done) { if (confirm('Mở biểu mẫu mới? Văn bản đang mở nếu chưa bấm Trình ký sẽ bị bỏ.')) restart(); return; }
@@ -1209,15 +1228,15 @@ $('fab').onclick = () => {
 };
 $('close').onclick = () => { $('panel').hidden = true; };
 setInterval(() => {
-  if (!host.isConnected && document.body) document.body.append(host);
+  mount();
   if (busy || opening) return;
-  const form = findForm(), menu = !form && bridge(window).state() === 'main', open = !$('panel').hidden;
+  const form = findForm(), menu = !form && findMenu(), login = !form && !menu && loginPage(), open = !$('panel').hidden;
   if (!form && ready && !done) { ready = false; refresh(); if (open) say('Biểu mẫu trên trang đã đóng. Bấm Đóng rồi mở lại.', true); }
   if (form && open && !ready && !done) loadForm(form); // danh sách chưa tải kịp: thử lại
   if (form && open && ready && !done) { try { if (keyOf(JSON.parse(form.readForm())) !== listKey) loadForm(form); } catch (e) {} }
-  $('fab').hidden = open || !(form || menu || done);
+  $('fab').hidden = open || login; // luôn hiện khi đã đăng nhập, dù menu chưa tải xong
   $('fab').textContent = done ? 'Làm văn bản khác' : form ? 'Thiết lập' : 'Tạo văn bản trình ký';
-  const auto = !done && !open && (form || menu) && store.get('tkAuto');
+  const auto = !done && !open && !login && (form || menu || Date.now() - started > 4000) && store.get('tkAuto');
   if (auto) openDoc(auto === '2');
 }, 700);
 
@@ -1416,10 +1435,13 @@ $('go').onclick = async () => {
   }
   busy = false; lock(); refresh(); if ($('go').onclick === restart) $('go').disabled = false;
 };
-scale(); document.body.append(host);
+// Gắn nút vào trang, và gắn lại mỗi khi trang tự vẽ lại hoặc quay về từ bộ nhớ đệm.
+function mount() { if (!host.isConnected && document.documentElement) { document.documentElement.append(host); scale(); } }
+mount(); const early = setInterval(() => { mount(); if (host.isConnected && document.body) { clearInterval(early); if (document.body && !loginPage() && !busy && !opening && $('panel').hidden) { $('fab').textContent ||= 'Tạo văn bản trình ký'; $('fab').hidden = false; } } }, 100);
+for (const ev of ['pageshow', 'DOMContentLoaded', 'load']) addEventListener(ev, mount);
 
 // ---------- Báo có bản mới (chỉ tải số phiên bản, không gửi gì đi; cập nhật do người dùng bấm trong Userscripts) ----------
-const VERSION = '1.3.1', META = 'https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky.meta.js';
+const VERSION = '1.3.2', META = 'https://raw.githubusercontent.com/anhnguyen7421/trinhky-iphone/main/trinhky.meta.js';
 const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
 try {
   if (typeof GM.xmlHttpRequest === 'function') GM.xmlHttpRequest({ method: 'GET', url: META + '?t=' + Math.floor(Date.now() / 6e5), onload: r => {
